@@ -1,0 +1,925 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.28;
+
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Strings} from "@openzeppelin/contracts/utils/Strings.sol";
+import {TrnchLspToken} from "./TrnchLspToken.sol";
+
+/// @notice The subset of the Chainlink AggregatorV3 proxy interface this contract reads.
+interface IAggregatorV3 {
+    function getRoundData(uint80 roundId)
+        external
+        view
+        returns (uint80 roundId_, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound);
+
+    function latestRoundData()
+        external
+        view
+        returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound);
+}
+
+/**
+ * @title TrnchLsp
+ * @notice Long Short Pair on stock prices, collateralised in USDG, on Robinhood Chain. For each scheduled slot of a
+ * market (for example NVDA from Monday open to Friday close), anyone can open a series. Depositing 1 USDG mints
+ * 1 Long + 1 Short. At expiry, 1 Long + 1 Short always share exactly 1 USDG:
+ *   longPayout  = clamp((P - pMin) / (pMax - pMin), 0, 1)       shortPayout = 1 - longPayout
+ * where P is the time-weighted average price (TWAP) of the Chainlink feed over the last hour before expiry, and
+ * [pMin, pMax] = P0 x (1 -/+ band), P0 being the TWAP of the first 30 minutes of the slot. A Long gains when the price
+ * rises, a Short when it falls, and the loss of either side is capped at what was paid for it. No leverage beyond the
+ * band, no liquidation, no oracle call at mint.
+ *
+ * Lifecycle of a series:
+ *   1. The owner schedules slots (start, expiry) per market in advance. Exchange calendars (holidays, half days,
+ *      daylight saving) are computed off chain; this contract computes no calendar.
+ *   2. `createSeries`: anyone, from start + 30 min to expiry - 27 h. Sets P0, pMin, pMax and the fees (a fee
+ *      proposal that has become executable is applied first, whoever calls).
+ *   3. `mint`: anyone, until `mintClose = expiry - 2 h`, except while a cancellation of the series is pending. Pays
+ *      amount + mint fee, receives amount Long + amount Short.
+ *   4. `recombine`: anyone holding both sides, any time before settlement, free, never paused.
+ *   5. `settle`: anyone, after expiry. `settleFallback`: anyone, after expiry + 72 h, when `settle` is impossible.
+ *      `settleNeutral`: anyone, after expiry + 14 days, if the series is still not settled: 0.5 / 0.5 (terminal path).
+ *   6. `redeem`: anyone holding either side, after settlement, minus the settlement fee.
+ *
+ * Price at an instant t (canonical rule, the same for P0, settle and the fallback): among the phases of the proxy
+ * (roundId = phaseId << 64 | aggregatorRoundId) up to its current phase, the phase in force at t is the most recent one
+ * whose round 1 was published at or before t; the price at t is the last round of that phase published at or before t.
+ * A newer phase therefore takes over from the instant its round 1 is published, and rounds that an older aggregator
+ * keeps publishing afterwards are ignored. `settle` and `createSeries` take only the id of the round in force at the
+ * window start; any other id reverts. The contract then walks the price changes itself until the window end. The
+ * result is the same whoever calls. A window with no new round uses the price in force at its start for the whole
+ * window (quiet market). A read that fails because the caller sent too little gas reverts, so a missing round cannot be
+ * faked by starving the call.
+ *
+ * Privileged roles (the owner, a Safe multisig; two-step ownership, renounce disabled). The owner can:
+ *   - add markets, schedule slots, change a market band (series created afterwards only) and its deposit caps (caps
+ *     never limit recombine, settle or redeem);
+ *   - propose new fees or fee recipient, applied by anyone (or by the next `createSeries`) from 24 h to 8 days after
+ *     the proposal, for series created afterwards; an unapplied proposal then lapses; fees are capped at
+ *     `MAX_FEE_BPS` (1 %), a constant;
+ *   - pause `createSeries` and `mint` only; recombine, settle, settleFallback, redeem and transfers are never blocked;
+ *   - cancel a series (corporate action, e.g. a stock split that the feed does not adjust): `proposeCancel`, then
+ *     `executeCancel` between 24 h and 72 h after the proposal and never after `mintClose` (1 h before the settlement
+ *     window opens); `revokeCancel` withdraws a proposal. A cancelled series settles at 0.5 / 0.5 with no settlement
+ *     fee. Every created series can be cancelled: a proposal made right after creation is executable for at least
+ *     1 h. This power can move value between Long and Short holders of that series; its 24 h delay lets holders exit
+ *     by recombining, and minting of the series is suspended while a proposal is pending.
+ * The owner cannot move collateral, change a created series, or touch a settlement. Fees accrue in the contract and
+ * `sweepFees` (anyone) sends them to the fee recipient.
+ *
+ * Collateral: USDG (6 decimals, centrally issued). Inflows are measured by balance difference. Outflows use
+ * SafeERC20. Invariant: for each series, the total paid at redemption never exceeds its collateral.
+ *
+ * About trnch: non-custodial trading terminal on Robinhood Chain.
+ *   Site:            https://trnch.fun
+ *   Docs:            https://docs.trnch.fun
+ *
+ * @dev No upgrade, no delegatecall, no payable function. Feed and USDG addresses are constructor and owner inputs.
+ */
+contract TrnchLsp is Ownable2Step, ReentrancyGuard {
+    using SafeERC20 for IERC20;
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Constants
+    // ----------------------------------------------------------------------------------------------------------------
+
+    /// @notice Payout scale: 1e6 = the whole unit of collateral.
+    uint256 public constant ONE = 1e6;
+    /// @notice Basis points denominator.
+    uint256 public constant BPS = 10_000;
+    /// @notice Hard cap of each fee (1 %).
+    uint16 public constant MAX_FEE_BPS = 100;
+    /// @notice Default mint and settlement fees (0.25 %).
+    uint16 public constant DEFAULT_FEE_BPS = 25;
+    /// @notice Band bounds (half width): 1 % to 90 %.
+    uint16 public constant MIN_BAND_BPS = 100;
+    uint16 public constant MAX_BAND_BPS = 9000;
+    /// @notice Longest accepted heartbeat for a market.
+    uint32 public constant MAX_HEARTBEAT = 7 days;
+    /// @notice Smallest mint: 1 USDG.
+    uint256 public constant MIN_MINT = 1e6;
+    /// @notice Length of the P0 window, from the slot start.
+    uint64 public constant OPEN_WINDOW = 30 minutes;
+    /// @notice Length of the settlement window, ending at expiry.
+    uint64 public constant SETTLE_WINDOW = 1 hours;
+    /// @notice Minting closes this long before expiry.
+    uint64 public constant MINT_CLOSE_BEFORE = 2 hours;
+    /// @notice Delay of fee changes and cancellations.
+    uint64 public constant TIMELOCK = 24 hours;
+    /// @notice A series must be created at least this long before expiry (27 h): a cancellation proposed right after
+    /// creation stays executable for at least 1 h before `mintClose`.
+    uint64 public constant CREATE_CLOSE_BEFORE = TIMELOCK + MINT_CLOSE_BEFORE + 1 hours;
+    /// @notice Shortest slot (28 h 30 min): leaves at least 1 h to call `createSeries` (start + 30 min to expiry - 27 h).
+    uint64 public constant MIN_SLOT_LENGTH = OPEN_WINDOW + CREATE_CLOSE_BEFORE + 1 hours;
+    /// @notice Delay before `settleFallback` opens.
+    uint64 public constant FALLBACK_DELAY = 72 hours;
+    /// @notice Delay before `settleNeutral` opens (terminal path).
+    uint64 public constant NEUTRAL_DELAY = 14 days;
+    /// @notice A fee proposal can be applied during this long after its delay, then it lapses.
+    uint64 public constant FEE_PROPOSAL_WINDOW = 7 days;
+    /// @notice A cancellation can be executed during this long after its delay, then the proposal lapses.
+    uint64 public constant CANCEL_WINDOW = 48 hours;
+    /// @notice Most rounds walked inside one window.
+    uint256 public constant MAX_ROUNDS = 200;
+    /// @notice Most slots scheduled in one call.
+    uint256 public constant MAX_SLOTS_PER_CALL = 400;
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Types
+    // ----------------------------------------------------------------------------------------------------------------
+
+    struct Market {
+        string symbol;
+        address feed;
+        uint32 heartbeatMax;
+        uint16 bandBps;
+        uint256 depositCap;
+        uint256 perTxCap;
+        /// Collateral of the unsettled series of this market (counted against `depositCap`).
+        uint256 openCollateral;
+    }
+
+    struct Slot {
+        uint64 start;
+        uint64 expiry;
+    }
+
+    struct Series {
+        uint32 marketId;
+        uint32 slotIndex;
+        uint64 startTime;
+        uint64 expiry;
+        uint64 mintClose;
+        uint32 heartbeatMax;
+        uint16 bandBps;
+        uint16 mintFeeBps;
+        uint16 settleFeeBps;
+        bool settled;
+        bool fallbackUsed;
+        bool cancelled;
+        uint64 cancelProposedAt;
+        address longToken;
+        address shortToken;
+        address feed;
+        uint256 p0;
+        uint256 pMin;
+        uint256 pMax;
+        /// TWAP (or fallback price) at settlement; 0 when the payout was set to 0.5 without a price.
+        uint256 settlePrice;
+        /// Payout of one Long, scale `ONE`; a Short pays `ONE - longPayout`.
+        uint256 longPayout;
+        /// Collateral still held for this series.
+        uint256 collateral;
+    }
+
+    struct Round {
+        uint80 id;
+        int256 answer;
+        uint256 at;
+    }
+
+    struct PendingFees {
+        uint16 mintFeeBps;
+        uint16 settleFeeBps;
+        address recipient;
+        uint64 executableAt;
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Storage
+    // ----------------------------------------------------------------------------------------------------------------
+
+    /// @notice The collateral token (USDG).
+    IERC20 public immutable usdg;
+
+    /// @notice Number of markets; ids run from 1 to `marketCount`.
+    uint256 public marketCount;
+    /// @notice Number of series; ids run from 1 to `seriesCount`.
+    uint256 public seriesCount;
+    /// @notice Mint fee applied to series created from now on.
+    uint16 public mintFeeBps;
+    /// @notice Settlement fee applied to series created from now on.
+    uint16 public settleFeeBps;
+    /// @notice Receiver of swept fees.
+    address public feeRecipient;
+    /// @notice Fees accrued and not swept yet.
+    uint256 public accruedFees;
+    /// @notice True while `createSeries` and `mint` are paused.
+    bool public isPaused;
+    /// @notice Pending fee change, if any (`executableAt` = 0 when none).
+    PendingFees public pendingFees;
+
+    mapping(uint256 marketId => Market) private _markets;
+    mapping(uint256 marketId => Slot[]) private _slots;
+    mapping(uint256 seriesId => Series) private _series;
+    /// @notice Series id of a slot, 0 when not created.
+    mapping(uint256 marketId => mapping(uint256 slotIndex => uint256 seriesId)) public seriesBySlot;
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Events
+    // ----------------------------------------------------------------------------------------------------------------
+
+    event MarketAdded(
+        uint256 indexed marketId,
+        string symbol,
+        address feed,
+        uint32 heartbeatMax,
+        uint16 bandBps,
+        uint256 depositCap,
+        uint256 perTxCap
+    );
+    event BandUpdated(uint256 indexed marketId, uint16 bandBps);
+    event CapsUpdated(uint256 indexed marketId, uint256 depositCap, uint256 perTxCap);
+    event SlotsScheduled(uint256 indexed marketId, uint256 firstIndex, uint256 count);
+    event SeriesCreated(
+        uint256 indexed seriesId,
+        uint256 indexed marketId,
+        uint256 slotIndex,
+        address longToken,
+        address shortToken,
+        uint256 p0,
+        uint256 pMin,
+        uint256 pMax,
+        uint64 expiry,
+        uint64 mintClose,
+        uint16 mintFeeBps,
+        uint16 settleFeeBps
+    );
+    event Minted(
+        uint256 indexed seriesId, address indexed payer, address indexed receiver, uint256 amount, uint256 fee
+    );
+    event Recombined(uint256 indexed seriesId, address indexed holder, address indexed receiver, uint256 amount);
+    event Settled(uint256 indexed seriesId, uint256 price, uint256 longPayout, bool fallbackUsed);
+    event Redeemed(
+        uint256 indexed seriesId,
+        address indexed holder,
+        address indexed receiver,
+        uint256 longAmount,
+        uint256 shortAmount,
+        uint256 gross,
+        uint256 fee
+    );
+    event CancelProposed(uint256 indexed seriesId, uint64 executableAt, uint64 deadline);
+    event CancelRevoked(uint256 indexed seriesId);
+    event CancelExecuted(uint256 indexed seriesId);
+    event FeesProposed(uint16 mintFeeBps, uint16 settleFeeBps, address recipient, uint64 executableAt);
+    event FeesRevoked();
+    event FeesApplied(uint16 mintFeeBps, uint16 settleFeeBps, address recipient);
+    event FeesSwept(address indexed recipient, uint256 amount);
+    event Paused(bool paused);
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Errors
+    // ----------------------------------------------------------------------------------------------------------------
+
+    error ZeroAddress();
+    error RenounceDisabled();
+    error BadDecimals();
+    error BadSymbol();
+    error BadHeartbeat();
+    error BadBand();
+    error UnknownMarket();
+    error UnknownSlot();
+    error UnknownSeries();
+    error EmptyBatch();
+    error BatchTooLarge();
+    error LengthMismatch();
+    error BadSlot(uint256 index);
+    error TooEarly();
+    error TooLate();
+    error SeriesExists(uint256 seriesId);
+    error IsPaused();
+    error MintClosed();
+    error BelowMinimum();
+    error PerTxCapExceeded();
+    error DepositCapExceeded();
+    error TransferShortfall();
+    error ZeroAmount();
+    error AlreadySettled();
+    error NotSettled();
+    error FeeTooHigh();
+    error NoPendingFees();
+    error FeesExpired();
+    error NoPendingCancel();
+    error CancelPending();
+    error HintTooEarly();
+    error HintTooLate();
+    error RoundMissing();
+    error InvalidPrice();
+    error FeedStale();
+    error NonMonotonic();
+    error TooManyRounds();
+    error InsufficientGas();
+    error FeedAlive();
+    error BadPriceRange();
+    error CollateralExceeded();
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Construction and admin
+    // ----------------------------------------------------------------------------------------------------------------
+
+    constructor(address initialOwner, address usdg_, address feeRecipient_) Ownable(initialOwner) {
+        if (usdg_ == address(0) || feeRecipient_ == address(0)) revert ZeroAddress();
+        if (IERC20Metadata(usdg_).decimals() != 6) revert BadDecimals();
+        usdg = IERC20(usdg_);
+        feeRecipient = feeRecipient_;
+        mintFeeBps = DEFAULT_FEE_BPS;
+        settleFeeBps = DEFAULT_FEE_BPS;
+        emit FeesApplied(DEFAULT_FEE_BPS, DEFAULT_FEE_BPS, feeRecipient_);
+    }
+
+    /// @notice Adds a market. `bandBps` is the half width of the band (3000 = +/-30 %).
+    function addMarket(
+        string calldata symbol,
+        address feed,
+        uint32 heartbeatMax,
+        uint16 bandBps,
+        uint256 depositCap,
+        uint256 perTxCap
+    ) external onlyOwner returns (uint256 marketId) {
+        uint256 len = bytes(symbol).length;
+        if (len == 0 || len > 16) revert BadSymbol();
+        if (feed == address(0) || feed.code.length == 0) revert ZeroAddress();
+        if (heartbeatMax == 0 || heartbeatMax > MAX_HEARTBEAT) revert BadHeartbeat();
+        if (bandBps < MIN_BAND_BPS || bandBps > MAX_BAND_BPS) revert BadBand();
+        marketId = ++marketCount;
+        Market storage m = _markets[marketId];
+        m.symbol = symbol;
+        m.feed = feed;
+        m.heartbeatMax = heartbeatMax;
+        m.bandBps = bandBps;
+        m.depositCap = depositCap;
+        m.perTxCap = perTxCap;
+        emit MarketAdded(marketId, symbol, feed, heartbeatMax, bandBps, depositCap, perTxCap);
+    }
+
+    /// @notice Changes the band of a market, for series created afterwards. Existing series keep their range.
+    function setBand(uint256 marketId, uint16 bandBps) external onlyOwner {
+        Market storage m = _market(marketId);
+        if (bandBps < MIN_BAND_BPS || bandBps > MAX_BAND_BPS) revert BadBand();
+        m.bandBps = bandBps;
+        emit BandUpdated(marketId, bandBps);
+    }
+
+    /// @notice Raises or lowers the deposit caps of a market, at any time. Caps only limit `mint`.
+    function setCaps(uint256 marketId, uint256 depositCap, uint256 perTxCap) external onlyOwner {
+        Market storage m = _market(marketId);
+        m.depositCap = depositCap;
+        m.perTxCap = perTxCap;
+        emit CapsUpdated(marketId, depositCap, perTxCap);
+    }
+
+    /**
+     * @notice Appends slots to a market. Each slot must start in the future, last at least `MIN_SLOT_LENGTH`, and the list
+     * (existing slots included) must be strictly increasing in (start, expiry): no duplicate.
+     */
+    function scheduleSlots(uint256 marketId, uint64[] calldata starts, uint64[] calldata expiries) external onlyOwner {
+        _market(marketId);
+        uint256 n = starts.length;
+        if (n == 0) revert EmptyBatch();
+        if (n > MAX_SLOTS_PER_CALL) revert BatchTooLarge();
+        if (expiries.length != n) revert LengthMismatch();
+        Slot[] storage slots = _slots[marketId];
+        uint256 first = slots.length;
+        Slot memory prev = first == 0 ? Slot(0, 0) : slots[first - 1];
+        for (uint256 i; i < n; ++i) {
+            uint64 s = starts[i];
+            uint64 e = expiries[i];
+            if (s <= block.timestamp || e < s + MIN_SLOT_LENGTH) revert BadSlot(i);
+            if (s < prev.start || (s == prev.start && e <= prev.expiry)) revert BadSlot(i);
+            prev = Slot(s, e);
+            slots.push(prev);
+        }
+        emit SlotsScheduled(marketId, first, n);
+    }
+
+    /// @notice Pauses or resumes `createSeries` and `mint`. Nothing else can be paused.
+    function setPaused(bool paused_) external onlyOwner {
+        isPaused = paused_;
+        emit Paused(paused_);
+    }
+
+    /**
+     * @notice Proposes new fees and recipient. Anyone can apply them from `TIMELOCK` to `TIMELOCK` +
+     * `FEE_PROPOSAL_WINDOW` after; `createSeries` applies them first when they are executable. A new proposal replaces
+     * the pending one.
+     */
+    function proposeFees(uint16 mintFeeBps_, uint16 settleFeeBps_, address recipient) external onlyOwner {
+        if (mintFeeBps_ > MAX_FEE_BPS || settleFeeBps_ > MAX_FEE_BPS) revert FeeTooHigh();
+        if (recipient == address(0)) revert ZeroAddress();
+        uint64 eta = uint64(block.timestamp) + TIMELOCK;
+        pendingFees = PendingFees(mintFeeBps_, settleFeeBps_, recipient, eta);
+        emit FeesProposed(mintFeeBps_, settleFeeBps_, recipient, eta);
+    }
+
+    /// @notice Applies the pending fees once the delay has passed, before they lapse. Series already created keep their
+    /// fees.
+    function applyFees() external {
+        PendingFees memory p = pendingFees;
+        if (p.executableAt == 0) revert NoPendingFees();
+        if (block.timestamp < p.executableAt) revert TooEarly();
+        if (block.timestamp > uint256(p.executableAt) + FEE_PROPOSAL_WINDOW) revert FeesExpired();
+        _applyFees(p);
+    }
+
+    function _applyFees(PendingFees memory p) private {
+        mintFeeBps = p.mintFeeBps;
+        settleFeeBps = p.settleFeeBps;
+        feeRecipient = p.recipient;
+        delete pendingFees;
+        emit FeesApplied(p.mintFeeBps, p.settleFeeBps, p.recipient);
+    }
+
+    /// @notice Withdraws the pending fee proposal.
+    function revokeFees() external onlyOwner {
+        if (pendingFees.executableAt == 0) revert NoPendingFees();
+        delete pendingFees;
+        emit FeesRevoked();
+    }
+
+    /// @notice Sends all accrued fees to the fee recipient. Anyone can call.
+    function sweepFees() external nonReentrant {
+        uint256 amount = accruedFees;
+        if (amount == 0) revert ZeroAmount();
+        accruedFees = 0;
+        address to = feeRecipient;
+        usdg.safeTransfer(to, amount);
+        emit FeesSwept(to, amount);
+    }
+
+    /**
+     * @notice Starts the cancellation of a series (corporate action). Privileged: see the contract notice. Executable
+     * from 24 h to 72 h after the proposal and never after `mintClose`; refused when that range is empty. Minting of
+     * the series is suspended while the proposal is pending.
+     * @dev Calling it again restarts the delay.
+     */
+    function proposeCancel(uint256 seriesId) external onlyOwner {
+        Series storage s = _seriesOf(seriesId);
+        if (s.settled) revert AlreadySettled();
+        uint64 eta = uint64(block.timestamp) + TIMELOCK;
+        if (eta > s.mintClose) revert TooLate();
+        s.cancelProposedAt = uint64(block.timestamp);
+        emit CancelProposed(seriesId, eta, _cancelDeadline(s));
+    }
+
+    /// @notice Withdraws a cancellation proposal; minting resumes.
+    function revokeCancel(uint256 seriesId) external onlyOwner {
+        Series storage s = _seriesOf(seriesId);
+        if (s.settled) revert AlreadySettled();
+        if (!_cancelPending(s)) revert NoPendingCancel();
+        s.cancelProposedAt = 0;
+        emit CancelRevoked(seriesId);
+    }
+
+    /// @notice Cancels a series at 0.5 / 0.5, from 24 h to 72 h after the proposal and never after `mintClose`.
+    function executeCancel(uint256 seriesId) external onlyOwner {
+        Series storage s = _seriesOf(seriesId);
+        if (s.settled) revert AlreadySettled();
+        if (s.cancelProposedAt == 0) revert NoPendingCancel();
+        if (block.timestamp < s.cancelProposedAt + TIMELOCK) revert TooEarly();
+        if (block.timestamp > _cancelDeadline(s)) revert TooLate();
+        s.cancelled = true;
+        _settleWith(s, 0, ONE / 2);
+        emit CancelExecuted(seriesId);
+    }
+
+    function renounceOwnership() public pure override {
+        revert RenounceDisabled();
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Series lifecycle
+    // ----------------------------------------------------------------------------------------------------------------
+
+    /**
+     * @notice Opens the series of a slot. Anyone, from start + 30 min to expiry - 27 h, once per slot. A fee proposal
+     * that is executable and not lapsed is applied first, so the fees of the series do not depend on the caller.
+     * @param startHint Id of the feed round in force at the slot start under the canonical rule (contract notice).
+     */
+    function createSeries(uint256 marketId, uint256 slotIndex, uint80 startHint)
+        external
+        nonReentrant
+        returns (uint256 seriesId)
+    {
+        if (isPaused) revert IsPaused();
+        Market storage m = _market(marketId);
+        if (slotIndex >= _slots[marketId].length) revert UnknownSlot();
+        Slot memory slot = _slots[marketId][slotIndex];
+        uint256 existing = seriesBySlot[marketId][slotIndex];
+        if (existing != 0) revert SeriesExists(existing);
+        if (block.timestamp <= slot.start + OPEN_WINDOW) revert TooEarly();
+        if (block.timestamp >= slot.expiry - CREATE_CLOSE_BEFORE) revert TooLate();
+
+        uint256 p0 = _twap(m.feed, m.heartbeatMax, slot.start, slot.start + OPEN_WINDOW, startHint);
+        uint256 pMin = p0 * (BPS - m.bandBps) / BPS;
+        uint256 pMax = p0 * (BPS + m.bandBps) / BPS;
+        if (pMin == 0 || pMax <= pMin) revert BadPriceRange();
+
+        PendingFees memory pf = pendingFees;
+        if (
+            pf.executableAt != 0 && block.timestamp >= pf.executableAt
+                && block.timestamp <= uint256(pf.executableAt) + FEE_PROPOSAL_WINDOW
+        ) _applyFees(pf);
+
+        seriesId = ++seriesCount;
+        seriesBySlot[marketId][slotIndex] = seriesId;
+        Series storage s = _series[seriesId];
+        s.marketId = uint32(marketId);
+        s.slotIndex = uint32(slotIndex);
+        s.startTime = slot.start;
+        s.expiry = slot.expiry;
+        s.mintClose = slot.expiry - MINT_CLOSE_BEFORE;
+        s.heartbeatMax = m.heartbeatMax;
+        s.bandBps = m.bandBps;
+        s.mintFeeBps = mintFeeBps;
+        s.settleFeeBps = settleFeeBps;
+        s.feed = m.feed;
+        s.p0 = p0;
+        s.pMin = pMin;
+        s.pMax = pMax;
+        (s.longToken, s.shortToken) = _deployTokens(m.symbol, slot.expiry, seriesId);
+        _emitCreated(seriesId, s);
+    }
+
+    /**
+     * @notice Deposits `amount` + mint fee in USDG and mints `amount` Long and `amount` Short to `receiver`.
+     * Anyone, before `mintClose`, when not paused. The caller must approve `previewMint` total first.
+     */
+    function mint(uint256 seriesId, uint256 amount, address receiver) external nonReentrant {
+        if (isPaused) revert IsPaused();
+        if (receiver == address(0)) revert ZeroAddress();
+        Series storage s = _seriesOf(seriesId);
+        if (s.settled) revert AlreadySettled();
+        if (block.timestamp >= s.mintClose) revert MintClosed();
+        if (_cancelPending(s)) revert CancelPending();
+        if (amount < MIN_MINT) revert BelowMinimum();
+        Market storage m = _markets[s.marketId];
+        if (amount > m.perTxCap) revert PerTxCapExceeded();
+        if (m.openCollateral + amount > m.depositCap) revert DepositCapExceeded();
+
+        uint256 fee = _ceilBps(amount, s.mintFeeBps);
+        uint256 total = amount + fee;
+        uint256 before = usdg.balanceOf(address(this));
+        usdg.safeTransferFrom(msg.sender, address(this), total);
+        if (usdg.balanceOf(address(this)) - before < total) revert TransferShortfall();
+
+        s.collateral += amount;
+        m.openCollateral += amount;
+        accruedFees += fee;
+        TrnchLspToken(s.longToken).mint(receiver, amount);
+        TrnchLspToken(s.shortToken).mint(receiver, amount);
+        emit Minted(seriesId, msg.sender, receiver, amount, fee);
+    }
+
+    /// @notice Burns `amount` Long and `amount` Short of the caller and returns `amount` USDG. Free, never paused.
+    function recombine(uint256 seriesId, uint256 amount, address receiver) external nonReentrant {
+        if (receiver == address(0)) revert ZeroAddress();
+        if (amount == 0) revert ZeroAmount();
+        Series storage s = _seriesOf(seriesId);
+        if (s.settled) revert AlreadySettled();
+        TrnchLspToken(s.longToken).burn(msg.sender, amount);
+        TrnchLspToken(s.shortToken).burn(msg.sender, amount);
+        s.collateral -= amount;
+        _markets[s.marketId].openCollateral -= amount;
+        usdg.safeTransfer(receiver, amount);
+        emit Recombined(seriesId, msg.sender, receiver, amount);
+    }
+
+    /**
+     * @notice Settles a series on the TWAP of the last hour before expiry. Anyone, after expiry.
+     * @param startRoundId Id of the round in force at `expiry - 1 h` under the canonical rule (contract notice).
+     */
+    function settle(uint256 seriesId, uint80 startRoundId) external nonReentrant {
+        Series storage s = _seriesOf(seriesId);
+        if (s.settled) revert AlreadySettled();
+        if (block.timestamp <= s.expiry) revert TooEarly();
+        uint256 price = _twap(s.feed, s.heartbeatMax, s.expiry - SETTLE_WINDOW, s.expiry, startRoundId);
+        _settleWith(s, price, payoutAt(price, s.pMin, s.pMax));
+        emit Settled(seriesId, price, s.longPayout, false);
+    }
+
+    /**
+     * @notice Last-resort settlement when `settle` is impossible (feed dead, sequencer down, window not walkable).
+     * Anyone, after expiry + 72 h, as long as the series is not settled.
+     * @param roundId The round in force at expiry under the canonical rule (see the contract notice); any other id
+     * reverts. Its price is used when it is positive and passes the freshness rule of `settle` (published at most
+     * `heartbeatMax` before the settlement window start); otherwise no valid round exists in
+     * [expiry - heartbeatMax, expiry] and the payout is 0.5 / 0.5. Pass 0 only when the feed itself no longer answers
+     * `latestRoundData` (the call reverts): the payout is then 0.5 / 0.5. A feed that answers, even with an empty
+     * current phase (`updatedAt == 0`), reverts `FeedAlive`; pass the round in force at expiry instead.
+     */
+    function settleFallback(uint256 seriesId, uint80 roundId) external nonReentrant {
+        Series storage s = _seriesOf(seriesId);
+        if (s.settled) revert AlreadySettled();
+        if (block.timestamp <= uint256(s.expiry) + FALLBACK_DELAY) revert TooEarly();
+        uint256 price;
+        uint256 lp = ONE / 2;
+        if (roundId == 0) {
+            (bool ok,,) = _latest(s.feed);
+            if (ok) revert FeedAlive();
+        } else {
+            (Round memory r,) = _inForce(s.feed, roundId, s.expiry);
+            if (r.answer > 0 && r.at + s.heartbeatMax >= s.expiry - SETTLE_WINDOW) {
+                price = uint256(r.answer);
+                lp = payoutAt(price, s.pMin, s.pMax);
+            }
+        }
+        _settleFallbackWith(seriesId, s, price, lp);
+    }
+
+    /**
+     * @notice Terminal path: a series still not settled 14 days after expiry (window not walkable, feed that burns all
+     * gas, more than `MAX_ROUNDS` rounds...) settles at 0.5 / 0.5. Anyone.
+     */
+    function settleNeutral(uint256 seriesId) external nonReentrant {
+        Series storage s = _seriesOf(seriesId);
+        if (s.settled) revert AlreadySettled();
+        if (block.timestamp <= uint256(s.expiry) + NEUTRAL_DELAY) revert TooEarly();
+        _settleFallbackWith(seriesId, s, 0, ONE / 2);
+    }
+
+    /**
+     * @notice Burns Long and Short of the caller after settlement and pays
+     * floor(long x longPayout) + floor(short x shortPayout), minus the settlement fee (rounded up).
+     */
+    function redeem(uint256 seriesId, uint256 longAmount, uint256 shortAmount, address receiver) external nonReentrant {
+        if (receiver == address(0)) revert ZeroAddress();
+        if (longAmount == 0 && shortAmount == 0) revert ZeroAmount();
+        Series storage s = _seriesOf(seriesId);
+        if (!s.settled) revert NotSettled();
+        if (longAmount != 0) TrnchLspToken(s.longToken).burn(msg.sender, longAmount);
+        if (shortAmount != 0) TrnchLspToken(s.shortToken).burn(msg.sender, shortAmount);
+        (uint256 gross, uint256 fee, uint256 net) = _redeemAmounts(s, longAmount, shortAmount);
+        if (gross > s.collateral) revert CollateralExceeded();
+        s.collateral -= gross;
+        accruedFees += fee;
+        if (net != 0) usdg.safeTransfer(receiver, net);
+        emit Redeemed(seriesId, msg.sender, receiver, longAmount, shortAmount, gross, fee);
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Views
+    // ----------------------------------------------------------------------------------------------------------------
+
+    /// @notice Everything about a series.
+    function series(uint256 seriesId) external view returns (Series memory) {
+        return _series[seriesId];
+    }
+
+    /// @notice Everything about a market.
+    function marketOf(uint256 marketId) external view returns (Market memory) {
+        return _markets[marketId];
+    }
+
+    /// @notice Number of slots of a market.
+    function slotCount(uint256 marketId) external view returns (uint256) {
+        return _slots[marketId].length;
+    }
+
+    /// @notice One slot of a market.
+    function slotOf(uint256 marketId, uint256 slotIndex) external view returns (Slot memory) {
+        return _slots[marketId][slotIndex];
+    }
+
+    /// @notice Cancellation state: pending (minting suspended), executable from `executableAt` to `deadline`.
+    function cancelState(uint256 seriesId) external view returns (bool pending, uint64 executableAt, uint64 deadline) {
+        Series storage s = _seriesOf(seriesId);
+        if (s.cancelProposedAt == 0 || s.settled) return (false, 0, 0);
+        return (_cancelPending(s), s.cancelProposedAt + TIMELOCK, _cancelDeadline(s));
+    }
+
+    /// @notice USDG to approve and pay for `amount` pairs, and the fee inside it.
+    function previewMint(uint256 seriesId, uint256 amount) external view returns (uint256 total, uint256 fee) {
+        fee = _ceilBps(amount, _seriesOf(seriesId).mintFeeBps);
+        total = amount + fee;
+    }
+
+    /// @notice What `redeem` would pay now; zeros before settlement.
+    function previewRedeem(uint256 seriesId, uint256 longAmount, uint256 shortAmount)
+        external
+        view
+        returns (uint256 gross, uint256 fee, uint256 net)
+    {
+        Series storage s = _seriesOf(seriesId);
+        if (!s.settled) return (0, 0, 0);
+        return _redeemAmounts(s, longAmount, shortAmount);
+    }
+
+    /// @notice Long payout (scale `ONE`) for a price and a range: clamp((price - pMin) / (pMax - pMin), 0, 1).
+    function payoutAt(uint256 price, uint256 pMin, uint256 pMax) public pure returns (uint256) {
+        if (price <= pMin) return 0;
+        if (price >= pMax) return ONE;
+        return (price - pMin) * ONE / (pMax - pMin);
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // Internals
+    // ----------------------------------------------------------------------------------------------------------------
+
+    function _market(uint256 marketId) private view returns (Market storage m) {
+        m = _markets[marketId];
+        if (m.feed == address(0)) revert UnknownMarket();
+    }
+
+    function _seriesOf(uint256 seriesId) private view returns (Series storage s) {
+        s = _series[seriesId];
+        if (s.longToken == address(0)) revert UnknownSeries();
+    }
+
+    function _ceilBps(uint256 amount, uint256 bps) private pure returns (uint256) {
+        return (amount * bps + BPS - 1) / BPS;
+    }
+
+    function _redeemAmounts(Series storage s, uint256 longAmount, uint256 shortAmount)
+        private
+        view
+        returns (uint256 gross, uint256 fee, uint256 net)
+    {
+        uint256 lp = s.longPayout;
+        gross = longAmount * lp / ONE + shortAmount * (ONE - lp) / ONE;
+        fee = s.cancelled ? 0 : _ceilBps(gross, s.settleFeeBps);
+        net = gross - fee;
+    }
+
+    function _settleFallbackWith(uint256 seriesId, Series storage s, uint256 price, uint256 lp) private {
+        s.fallbackUsed = true;
+        _settleWith(s, price, lp);
+        emit Settled(seriesId, price, lp, true);
+    }
+
+    /// @dev A cancellation proposal is pending until it is executed, revoked or past its deadline.
+    function _cancelPending(Series storage s) private view returns (bool) {
+        return s.cancelProposedAt != 0 && block.timestamp <= _cancelDeadline(s);
+    }
+
+    function _cancelDeadline(Series storage s) private view returns (uint64) {
+        uint64 d = s.cancelProposedAt + TIMELOCK + CANCEL_WINDOW;
+        return d < s.mintClose ? d : s.mintClose;
+    }
+
+    function _settleWith(Series storage s, uint256 price, uint256 lp) private {
+        s.settled = true;
+        s.settlePrice = price;
+        s.longPayout = lp;
+        _markets[s.marketId].openCollateral -= s.collateral;
+    }
+
+    function _deployTokens(string memory symbol, uint64 expiry, uint256 seriesId)
+        private
+        returns (address longToken, address shortToken)
+    {
+        (uint256 y, uint256 mo, uint256 d) = _date(expiry);
+        string memory iso = string.concat(Strings.toString(y), "-", _two(mo), "-", _two(d));
+        string memory short6 = string.concat(_two(y % 100), _two(mo), _two(d));
+        longToken = address(
+            new TrnchLspToken(string.concat(symbol, " Long ", iso), string.concat(symbol, "L-", short6), seriesId, true)
+        );
+        shortToken = address(
+            new TrnchLspToken(
+                string.concat(symbol, " Short ", iso), string.concat(symbol, "S-", short6), seriesId, false
+            )
+        );
+    }
+
+    function _emitCreated(uint256 seriesId, Series storage s) private {
+        emit SeriesCreated(
+            seriesId,
+            s.marketId,
+            s.slotIndex,
+            s.longToken,
+            s.shortToken,
+            s.p0,
+            s.pMin,
+            s.pMax,
+            s.expiry,
+            s.mintClose,
+            s.mintFeeBps,
+            s.settleFeeBps
+        );
+    }
+
+    /**
+     * @dev Time-weighted average of the feed over [windowStart, windowEnd]. `hint` must be the round in force at
+     * `windowStart` under the canonical rule, not older than `heartbeatMax`. The price changes inside the window are
+     * then walked in order; each price counts until the next one, the last one until `windowEnd`.
+     */
+    function _twap(address feed, uint256 heartbeatMax, uint256 windowStart, uint256 windowEnd, uint80 hint)
+        private
+        view
+        returns (uint256)
+    {
+        (Round memory cur, Round[] memory firsts) = _inForce(feed, hint, windowStart);
+        if (cur.at + heartbeatMax < windowStart) revert FeedStale();
+        if (cur.answer <= 0) revert InvalidPrice();
+
+        uint256 base = uint256(hint) >> 64;
+        uint256 t = windowStart;
+        uint256 sum;
+        for (uint256 i;; ++i) {
+            Round memory nxt = _next(feed, cur, firsts, base);
+            if (nxt.at == 0 || nxt.at > windowEnd) break;
+            if (i == MAX_ROUNDS) revert TooManyRounds();
+            if (nxt.answer <= 0) revert InvalidPrice();
+            sum += uint256(cur.answer) * (nxt.at - t);
+            t = nxt.at;
+            cur = nxt;
+        }
+        sum += uint256(cur.answer) * (windowEnd - t);
+        return sum / (windowEnd - windowStart);
+    }
+
+    /**
+     * @dev Checks that `id` is the round in force at `t` under the canonical rule and returns it, with round 1 of each
+     * phase above it up to the proxy's current phase. Reverts `HintTooLate` if published after `t`, `HintTooEarly` if
+     * a newer phase or a later round of its phase was already published at `t`.
+     */
+    function _inForce(address feed, uint80 id, uint256 t) private view returns (Round memory r, Round[] memory firsts) {
+        r = _read(feed, id);
+        if (r.at == 0) revert RoundMissing();
+        if (r.at > t) revert HintTooLate();
+        uint256 base = uint256(id) >> 64;
+        (bool ok, uint256 last,) = _latest(feed);
+        if (!ok) revert RoundMissing();
+        firsts = new Round[](last > base ? last - base : 0);
+        for (uint256 k; k < firsts.length; ++k) {
+            firsts[k] = _read(feed, uint80(((base + 1 + k) << 64) | 1));
+            if (firsts[k].at != 0 && firsts[k].at <= t) revert HintTooEarly();
+        }
+        uint256 nextAt = _next(feed, r, firsts, base).at;
+        if (nextAt != 0 && nextAt <= t) revert HintTooEarly();
+    }
+
+    /**
+     * @dev The next price change after `cur`: round 1 of the newer phase that publishes first (ties: the newest), if
+     * not after the successor of `cur` in its own phase; else that successor. `at == 0` when none. `firsts[k]` is
+     * round 1 of phase `base + 1 + k`.
+     */
+    function _next(address feed, Round memory cur, Round[] memory firsts, uint256 base)
+        private
+        view
+        returns (Round memory r)
+    {
+        if (uint64(cur.id) != type(uint64).max) r = _read(feed, cur.id + 1);
+        if (r.at != 0 && r.at < cur.at) revert NonMonotonic();
+        Round memory take;
+        for (uint256 k = (uint256(cur.id) >> 64) - base; k < firsts.length; ++k) {
+            uint256 at = firsts[k].at;
+            if (at != 0 && (take.at == 0 || at <= take.at)) take = firsts[k];
+        }
+        if (take.at != 0 && (r.at == 0 || take.at <= r.at)) r = take;
+    }
+
+    /**
+     * @dev Reads a round; `at == 0` means "no such round" (a revert, a short answer or `updatedAt == 0`). A failed call
+     * that left less than 1/64 of the gas reverts instead, so a caller cannot make a round look missing by sending too
+     * little gas.
+     */
+    function _read(address feed, uint80 id) private view returns (Round memory r) {
+        (bool ok, bytes memory data) = _call(feed, abi.encodeCall(IAggregatorV3.getRoundData, (id)));
+        if (!ok) return r;
+        r.id = id;
+        (, r.answer,, r.at,) = abi.decode(data, (uint256, int256, uint256, uint256, uint256));
+    }
+
+    /// @dev `latestRoundData`: `ok` false when the feed no longer answers; `phase` is the proxy's current phase.
+    function _latest(address feed) private view returns (bool ok, uint256 phase, uint256 at) {
+        bytes memory data;
+        (ok, data) = _call(feed, abi.encodeCall(IAggregatorV3.latestRoundData, ()));
+        if (!ok) return (ok, 0, 0);
+        uint256 id;
+        (id,,, at,) = abi.decode(data, (uint256, int256, uint256, uint256, uint256));
+        phase = uint16(id >> 64);
+    }
+
+    /// @dev Static call with the 1/64 gas guard; `ok` false on a revert or an answer shorter than 5 words.
+    function _call(address feed, bytes memory payload) private view returns (bool ok, bytes memory data) {
+        uint256 gasBefore = gasleft();
+        (ok, data) = feed.staticcall(payload);
+        if (!ok || data.length < 160) {
+            if (gasleft() <= gasBefore / 64) revert InsufficientGas();
+            ok = false;
+        }
+    }
+
+    /// @dev Civil date (UTC) of a unix time.
+    function _date(uint256 ts) private pure returns (uint256 y, uint256 m, uint256 d) {
+        uint256 z = ts / 86400 + 719468;
+        uint256 era = z / 146097;
+        uint256 doe = z - era * 146097;
+        uint256 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        uint256 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        uint256 mp = (5 * doy + 2) / 153;
+        d = doy - (153 * mp + 2) / 5 + 1;
+        m = mp < 10 ? mp + 3 : mp - 9;
+        y = yoe + era * 400 + (m <= 2 ? 1 : 0);
+    }
+
+    function _two(uint256 v) private pure returns (string memory) {
+        return string(abi.encodePacked(bytes1(uint8(48 + v / 10)), bytes1(uint8(48 + v % 10))));
+    }
+}
