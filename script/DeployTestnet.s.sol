@@ -3,6 +3,7 @@ pragma solidity 0.8.28;
 
 import {Script, console} from "forge-std/Script.sol";
 import {TrnchLsp} from "../src/TrnchLsp.sol";
+import {MockUSDG, MockFeed} from "./mocks/TestnetMocks.sol";
 
 /**
  * @title DeployTestnet
@@ -23,6 +24,9 @@ import {TrnchLsp} from "../src/TrnchLsp.sol";
  *   LSP_BANDS_BPS       half band of each market in bps (3000 = +/-30 %)
  *   LSP_DEPOSIT_CAPS    deposit cap of each market, USDG base units (6 decimals)
  *   LSP_PER_TX_CAPS     per-transaction cap of each market, USDG base units
+ * Mocks (no testnet USDG or Chainlink stock feed address is known): set LSP_MOCKS=1 to deploy a MockUSDG (free mint)
+ * and one MockFeed per market (price set by the Safe via `setPrice`). Then LSP_USDG and LSP_FEEDS are ignored and
+ * LSP_MOCK_PRICES (8 decimals, e.g. 18000000000 = 180 USD, one per market) is required. Chain 46630 only.
  * Optional (applied to every market):
  *   LSP_SLOT_STARTS     unix start times of slots, strictly increasing and in the future
  *   LSP_SLOT_EXPIRIES   unix expiry of each slot, same length
@@ -34,6 +38,8 @@ contract DeployTestnet is Script {
         address owner;
         address usdg;
         address feeRecipient;
+        bool mocks;
+        uint256[] mockPrices;
         string[] symbols;
         address[] feeds;
         uint256[] heartbeats;
@@ -50,6 +56,15 @@ contract DeployTestnet is Script {
 
         vm.startBroadcast();
         (, address deployer,) = vm.readCallers();
+        if (p.mocks) {
+            p.usdg = address(new MockUSDG());
+            console.log("MockUSDG:", p.usdg);
+            p.feeds = new address[](p.symbols.length);
+            for (uint256 i; i < p.symbols.length; ++i) {
+                p.feeds[i] = address(new MockFeed(p.symbols[i], p.owner, int256(p.mockPrices[i])));
+                console.log("MockFeed:", p.feeds[i]);
+            }
+        }
         lsp = new TrnchLsp(deployer, p.usdg, p.feeRecipient);
         console.log("TrnchLsp:", address(lsp));
 
@@ -89,10 +104,17 @@ contract DeployTestnet is Script {
 
     function _load() internal view returns (Params memory p) {
         p.owner = vm.envAddress("LSP_OWNER");
-        p.usdg = vm.envAddress("LSP_USDG");
+        p.mocks = vm.envOr("LSP_MOCKS", false);
+        if (p.mocks) {
+            // Mocks are for the testnet only (also enforced in `run`).
+            require(block.chainid == TESTNET_CHAIN_ID, "LSP_MOCKS only on chain 46630");
+            p.mockPrices = vm.envUint("LSP_MOCK_PRICES", ",");
+        } else {
+            p.usdg = vm.envAddress("LSP_USDG");
+            p.feeds = vm.envAddress("LSP_FEEDS", ",");
+        }
         p.feeRecipient = vm.envAddress("LSP_FEE_RECIPIENT");
         p.symbols = vm.envString("LSP_SYMBOLS", ",");
-        p.feeds = vm.envAddress("LSP_FEEDS", ",");
         p.heartbeats = vm.envUint("LSP_HEARTBEATS", ",");
         p.bands = vm.envUint("LSP_BANDS_BPS", ",");
         p.depositCaps = vm.envUint("LSP_DEPOSIT_CAPS", ",");
@@ -104,7 +126,7 @@ contract DeployTestnet is Script {
         uint256 n = p.symbols.length;
         require(n != 0, "no market");
         require(
-            p.feeds.length == n && p.heartbeats.length == n && p.bands.length == n && p.depositCaps.length == n
+            (p.mocks ? p.mockPrices.length == n : p.feeds.length == n) && p.heartbeats.length == n && p.bands.length == n && p.depositCaps.length == n
                 && p.perTxCaps.length == n,
             "market lists differ in length"
         );

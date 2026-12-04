@@ -16,6 +16,7 @@ contract DeployTestnetTest is Test {
         MockAggregator f2 = new MockAggregator();
 
         vm.setEnv("LSP_OWNER", vm.toString(safe));
+        vm.setEnv("LSP_MOCKS", "false");
         vm.setEnv("LSP_USDG", vm.toString(address(usdg)));
         vm.setEnv("LSP_FEE_RECIPIENT", vm.toString(safe));
         vm.setEnv("LSP_SYMBOLS", "NVDA,TSLA");
@@ -35,5 +36,32 @@ contract DeployTestnetTest is Test {
         vm.prank(safe);
         lsp.acceptOwnership();
         assertEq(lsp.owner(), safe);
+    }
+
+    function test_scriptWithMocks() public {
+        vm.chainId(46630);
+        address safe = makeAddr("safe");
+        vm.setEnv("LSP_OWNER", vm.toString(safe));
+        vm.setEnv("LSP_MOCKS", "true");
+        vm.setEnv("LSP_MOCK_PRICES", "18000000000");
+        vm.setEnv("LSP_FEE_RECIPIENT", vm.toString(safe));
+        vm.setEnv("LSP_SYMBOLS", "NVDA");
+        vm.setEnv("LSP_HEARTBEATS", "86400");
+        vm.setEnv("LSP_BANDS_BPS", "3000");
+        vm.setEnv("LSP_DEPOSIT_CAPS", "10000000000");
+        vm.setEnv("LSP_PER_TX_CAPS", "1000000000");
+        vm.setEnv("LSP_SLOT_STARTS", vm.toString(block.timestamp + 1 days));
+        vm.setEnv("LSP_SLOT_EXPIRIES", vm.toString(block.timestamp + 6 days));
+        TrnchLsp lsp = new DeployTestnet().run();
+        assertEq(lsp.marketCount(), 1);
+        assertEq(address(lsp.usdg()) != address(0), true);
+    }
+
+    function test_mocksRefusedOffTestnet() public {
+        vm.chainId(4663);
+        vm.setEnv("LSP_MOCKS", "true");
+        DeployTestnet d = new DeployTestnet();
+        vm.expectRevert("DeployTestnet: wrong chain, expected 46630");
+        d.run();
     }
 }

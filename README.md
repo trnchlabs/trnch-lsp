@@ -52,8 +52,11 @@ forge script script/DeployTestnet.s.sol:DeployTestnet \
 
 Leave out `--broadcast --verify` for a dry run. The script prints every deployed address.
 
-Not published yet, to fill in before running: testnet USDG address, testnet Chainlink stock feed addresses (the
-mainnet ones do not exist on testnet).
+No official testnet USDG or Chainlink stock feed address is published (the mainnet ones have no code on testnet), so
+use mocks: set `LSP_MOCKS=1` and `LSP_MOCK_PRICES` (8 decimals, one per market, e.g. `18000000000` = 180 USD) and leave
+`LSP_USDG` and `LSP_FEEDS` unset. The script then deploys `MockUSDG` (6 decimals, anyone can mint) and one `MockFeed` per
+market (`setPrice` callable by the Safe only). Mocks are refused outside chain 46630 and live in `script/mocks/`, not in
+`src/`.
 
 ## License
 
