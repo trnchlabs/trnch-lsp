@@ -24,6 +24,37 @@ forge test
 
 Solidity 0.8.28, Foundry. Dependencies: OpenZeppelin Contracts 5.7.0, forge-std 1.16.2.
 
+## Deploy on Robinhood Chain testnet (chain id 46630)
+
+`script/DeployTestnet.s.sol` deploys `TrnchLsp`, adds the markets and (optionally) schedules slots. The deployer signs
+himself (`--ledger`, `--account <keystore name>` or `--interactive`); the script never reads a private key. The
+deployer is owner during the script, then proposes the ownership to the Safe, which must call `acceptOwnership()`.
+
+```sh
+export LSP_OWNER=<Safe address>
+export LSP_USDG=<testnet USDG address>
+export LSP_FEE_RECIPIENT=<fee recipient address>
+export LSP_SYMBOLS=NVDA,TSLA
+export LSP_FEEDS=<NVDA feed>,<TSLA feed>
+export LSP_HEARTBEATS=86400,86400
+export LSP_BANDS_BPS=3000,3000
+export LSP_DEPOSIT_CAPS=10000000000,10000000000   # USDG base units (6 decimals)
+export LSP_PER_TX_CAPS=1000000000,1000000000
+# optional, applied to every market (unix time, in the future):
+# export LSP_SLOT_STARTS=...  LSP_SLOT_EXPIRIES=...
+
+forge script script/DeployTestnet.s.sol:DeployTestnet \
+  --rpc-url https://rpc.testnet.chain.robinhood.com \
+  --ledger --sender <deployer address> \
+  --broadcast --verify \
+  --verifier blockscout --verifier-url https://explorer.testnet.chain.robinhood.com/api/
+```
+
+Leave out `--broadcast --verify` for a dry run. The script prints every deployed address.
+
+Not published yet, to fill in before running: testnet USDG address, testnet Chainlink stock feed addresses (the
+mainnet ones do not exist on testnet).
+
 ## License
 
 MIT
