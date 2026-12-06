@@ -9,8 +9,20 @@ before settlement.
 
 | Contract | Role | Address |
 |----------|------|---------|
-| `TrnchLsp` | Markets, series, mint, recombine, settlement, redemption | not deployed |
+| `TrnchLsp` | Markets, series, mint, recombine, settlement, redemption | mainnet: not deployed |
 | `TrnchLspToken` | ERC-20 of each side of a series (6 decimals) | created per series |
+
+### Robinhood Chain testnet (46630), internal testing
+
+| Contract | Address |
+|----------|---------|
+| `TrnchLsp` | [`0x8c8d141620D011B1a11203186e92F256b4Ee9971`](https://explorer.testnet.chain.robinhood.com/address/0x8c8d141620D011B1a11203186e92F256b4Ee9971) |
+| `MockUSDG` (free mint, 6 decimals) | [`0xc0980Ec382516C06956d174DCbE3aA45fD2B15F9`](https://explorer.testnet.chain.robinhood.com/address/0xc0980Ec382516C06956d174DCbE3aA45fD2B15F9) |
+| `MockFeed` TSLA (market 1) | [`0x9355657721bf54385d22Ce3f64F287045f6b859A`](https://explorer.testnet.chain.robinhood.com/address/0x9355657721bf54385d22Ce3f64F287045f6b859A) |
+| `MockFeed` NVDA (market 2) | [`0x85cC8f0c298A672B0D150a83A30e072f45b3F304`](https://explorer.testnet.chain.robinhood.com/address/0x85cC8f0c298A672B0D150a83A30e072f45b3F304) |
+| `MockFeed` AAPL (market 3) | [`0x230e9D6EdB50Fb70f1C2a99BAA6FB48835E260b2`](https://explorer.testnet.chain.robinhood.com/address/0x230e9D6EdB50Fb70f1C2a99BAA6FB48835E260b2) |
+
+Test deployment only: mock collateral and mock price feeds, owner is a testnet-only wallet. Not the mainnet setup.
 
 Security model, trust assumptions, invariants and audits: [SECURITY.md](SECURITY.md).
 
