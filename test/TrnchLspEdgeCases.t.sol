@@ -132,7 +132,7 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         uint64[] memory e = new uint64[](1);
         (s[0], e[0]) = (START, EXPIRY);
         vm.startPrank(owner);
-        mid = lsp.addMarket("NVDA", feed, 1 days, band, cap, cap);
+        mid = lsp.addMarket("NVDA", feed, 1 days, band, cap, 0);
         lsp.scheduleSlots(mid, s, e);
         vm.stopPrank();
     }
@@ -160,7 +160,7 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         feed.confirmPhase(2);
 
         vm.warp(EXPIRY + 1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, hintOld);
         lsp.settle(sid, hintNew);
         assertEq(lsp.series(sid).settlePrice, uint256(99_80000000));
@@ -177,14 +177,14 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         feed.confirmPhase(2);
 
         vm.warp(uint256(EXPIRY) + 72 hours + 1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settleFallback(sid, rOld);
         lsp.settleFallback(sid, rNew);
         assertEq(lsp.series(sid).longPayout, 300_000);
     }
 
-    /// Une phase qui commence dans la fenetre prend la main a son round 1 ; l'ancien agregateur est ignore ensuite.
-    function test_NewPhaseInsideWindow_SettleWalksIntoIt() public {
+    /// Une phase qui commence dans la fenetre : settle revert quel que soit le hint ; le repli la regle apres 72 h.
+    function test_NewPhaseInsideWindow_SettleRevertsFallbackSettles() public {
         (OverlapPhaseFeed feed,, uint256 sid) = _overlapSeries(3000);
         vm.prank(alice);
         lsp.mint(sid, 1_000e6, alice);
@@ -192,17 +192,20 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         uint80 hintOld = feed.push(1, 100 * P, WS - 100);
         feed.push(1, 101 * P, WS + 1800);
         uint80 new1 = feed.push(2, 100 * P, WS + 600);
-        feed.push(2, 102 * P, WS + 2400);
+        uint80 new2 = feed.push(2, 102 * P, WS + 2400);
         feed.confirmPhase(2);
 
         vm.warp(EXPIRY + 1);
         vm.expectRevert(TrnchLsp.HintTooLate.selector);
         lsp.settle(sid, new1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, uint80((1 << 64) | 1));
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, hintOld);
-        assertEq(lsp.series(sid).settlePrice, uint256(100 * P * 2400 + 102 * P * 1200) / 3600);
-        assertFalse(lsp.series(sid).fallbackUsed);
+        vm.warp(EXPIRY + 72 hours + 1);
+        lsp.settleFallback(sid, new2);
+        assertEq(lsp.series(sid).settlePrice, uint256(102 * P));
+        assertTrue(lsp.series(sid).fallbackUsed);
     }
 
     /// Derriere un proxy qui fait suivre, aucune limite de gaz ne change le prix de reglement.
@@ -234,8 +237,8 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         assertGt(successes, 0);
     }
 
-    /// Une proposition d'annulation suspend le mint, expire apres 72 h et ne s'execute jamais apres mintClose.
-    function test_CancelProposal_LapsesAndNeverExecutesAfterMintClose() public {
+    /// Une proposition d'annulation suspend le mint jusqu'a mintClose et ne s'execute jamais apres.
+    function test_CancelProposal_SuspendsMintAndNeverExecutesAfterMintClose() public {
         (OverlapPhaseFeed feed,, uint256 sid) = _overlapSeries(3000);
         vm.prank(owner);
         lsp.proposeCancel(sid);
@@ -245,6 +248,7 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         lsp.mint(sid, 1_000e6, alice);
         vm.warp(block.timestamp + 72 hours + 1);
         vm.prank(alice);
+        vm.expectRevert(TrnchLsp.CancelPending.selector);
         lsp.mint(sid, 1_000e6, alice);
 
         uint80 h = feed.push(1, 130 * P, WS - 10);
@@ -265,7 +269,7 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         uint64[] memory e = new uint64[](1);
         (s[0], e[0]) = (START, START + 1 days + 20 minutes);
         vm.startPrank(owner);
-        uint256 mid = lsp.addMarket("NVDA", address(feed), 1 days, 3000, 1e12, 1e12);
+        uint256 mid = lsp.addMarket("NVDA", address(feed), 1 days, 3000, 1e12, 0);
         vm.expectRevert(abi.encodeWithSelector(TrnchLsp.BadSlot.selector, 0));
         lsp.scheduleSlots(mid, s, e);
         vm.stopPrank();
@@ -281,7 +285,7 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         vm.expectRevert(TrnchLsp.DepositCapExceeded.selector);
         lsp.mint(sid, 1e6, alice);
         vm.prank(owner);
-        lsp.setCaps(mid, 2_000_000e6, 2_000_000e6);
+        lsp.setCaps(mid, 2_000_000e6, 0);
         vm.prank(alice);
         lsp.mint(sid, 1e6, alice);
         vm.warp(EXPIRY - 2 hours - 1);
@@ -318,7 +322,7 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
         vm.expectRevert(TrnchLsp.TooLate.selector);
         lsp.executeCancel(sid);
         vm.prank(owner);
-        vm.expectRevert(TrnchLsp.TooLate.selector);
+        vm.expectRevert(TrnchLsp.CancelAlreadyProposed.selector);
         lsp.proposeCancel(sid);
 
         vm.warp(EXPIRY + 1);
@@ -353,7 +357,7 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
         OverlapPhaseFeed f = new OverlapPhaseFeed();
         f.confirmPhase(2);
         vm.startPrank(owner);
-        uint256 mid = lsp.addMarket("TSLA", address(f), 1 days, 3000, 1_000_000e6, 100_000e6);
+        uint256 mid = lsp.addMarket("TSLA", address(f), 1 days, 3000, 1_000_000e6, 0);
         lsp.scheduleSlots(mid, _u64(START), _u64(EXPIRY));
         vm.stopPrank();
 
@@ -369,7 +373,7 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
         f.push(2, 118e8, EXPIRY + 10);
 
         vm.warp(EXPIRY + 1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, h1);
         lsp.settle(sid, h2);
         assertEq(lsp.series(sid).settlePrice, uint256(110e8 * 300 + 118e8 * 3300) / 3600);
@@ -379,7 +383,7 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
     function test_NestedProxy_CheapReadsNeverTruncateTwap() public {
         NestedProxy px = new NestedProxy(agg);
         vm.startPrank(owner);
-        uint256 mid = lsp.addMarket("AMD", address(px), 1 days, 3000, 1_000_000e6, 100_000e6);
+        uint256 mid = lsp.addMarket("AMD", address(px), 1 days, 3000, 1_000_000e6, 0);
         lsp.scheduleSlots(mid, _u64(START), _u64(EXPIRY));
         vm.stopPrank();
         vm.warp(START + 30 minutes + 1);
@@ -414,16 +418,16 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
         lsp.scheduleSlots(1, _u64(s0), _u64(s0 + minLen - 1));
     }
 
-    /// Une phase en ombre qui commence dans la fenetre ne bloque pas le reglement.
-    function test_ShadowPhaseInsideWindow_Settles() public {
+    /// Une phase qui commence dans la fenetre fait reverter settle (une seule phase par fenetre).
+    function test_PhaseStartInsideWindow_RevertsSettle() public {
         uint256 sid = _create();
         uint80 h = agg.push(100e8, WS - 100);
         agg.push(101e8, WS + 1800);
         agg.nextPhase();
         agg.pushTo(2, 100e8, WS + 600);
         vm.warp(EXPIRY + 1);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, h);
-        assertEq(lsp.series(sid).settlePrice, 100e8);
     }
 
     /// Un flux qui brule tout le gaz ne bloque pas une serie : chemin neutre apres 14 jours.
@@ -442,7 +446,7 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
         lsp.redeem(sid, 1_000e6, 1_000e6, alice);
     }
 
-    /// Le round 0 du repli est refuse tant que le proxy repond, meme avec une phase courante vide.
+    /// Le round 0 du repli est refuse (RoundMissing) ; le round en vigueur regle meme avec une phase courante vide.
     function test_FallbackRoundZero_RefusedWhileProxyAnswers() public {
         uint256 sid = _create();
         _mint(alice, sid, 1_000e6);
@@ -456,7 +460,7 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
         vm.revertToState(snap);
 
         vm.prank(bob);
-        vm.expectRevert(TrnchLsp.FeedAlive.selector);
+        vm.expectRevert(TrnchLsp.RoundMissing.selector);
         lsp.settleFallback(sid, 0);
         lsp.settleFallback(sid, h);
         assertEq(lsp.series(sid).longPayout, 1e6);
@@ -471,7 +475,7 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
         vm.warp(EXPIRY + 72 hours + 1);
 
         vm.prank(bob);
-        vm.expectRevert(TrnchLsp.FeedAlive.selector);
+        vm.expectRevert(TrnchLsp.RoundMissing.selector);
         lsp.settleFallback(sid, 0);
         assertFalse(lsp.series(sid).settled);
         lsp.settleFallback(sid, h);
@@ -523,7 +527,7 @@ contract TrnchLspEdgeCasesTest is TrnchLspBase {
     /// Une serie echue non reglee compte dans le plafond du marche jusqu'a son reglement.
     function test_ExpiredUnsettledSeries_HoldsCapUntilSettled() public {
         vm.prank(owner);
-        lsp.setCaps(1, 1_000e6, 1_000e6);
+        lsp.setCaps(1, 1_000e6, 0);
         uint64 s2 = EXPIRY + 2 days;
         vm.prank(owner);
         lsp.scheduleSlots(1, _u64(s2), _u64(s2 + 4 days));
@@ -622,7 +626,7 @@ contract TrnchLspPhasedFeedEdgeCasesTest is Test {
         uint64[] memory e = new uint64[](1);
         (s[0], e[0]) = (START, EXPIRY);
         vm.startPrank(owner);
-        lsp.addMarket("NVDA", address(feed), 1 days, 1000, 1_000_000e6, 100_000e6);
+        lsp.addMarket("NVDA", address(feed), 1 days, 1000, 1_000_000e6, 0);
         lsp.scheduleSlots(1, s, e);
         vm.stopPrank();
         r1 = feed.push(1, 100 * P, START - 600);
@@ -646,8 +650,8 @@ contract TrnchLspPhasedFeedEdgeCasesTest is Test {
         lsp.mint(sid, amount, who);
     }
 
-    /// Une proposition d'annulation laissee expirer : le mint reprend et la serie se regle au prix.
-    function test_CancelProposal_LapsedLetsSeriesSettle() public {
+    /// Une proposition que personne n'execute avant mintClose devient sans effet : la serie se regle au prix.
+    function test_CancelProposal_UnexecutedAtMintCloseLetsSeriesSettle() public {
         uint256 sid = _create();
         _mint(alice, sid, 1000e6);
         vm.prank(owner);
@@ -659,7 +663,9 @@ contract TrnchLspPhasedFeedEdgeCasesTest is Test {
         vm.expectRevert(TrnchLsp.CancelPending.selector);
         lsp.mint(sid, 5000e6, bob);
         vm.warp(proposedAt + 3 days + 1);
-        _mint(bob, sid, 5000e6);
+        vm.prank(bob);
+        vm.expectRevert(TrnchLsp.CancelPending.selector);
+        lsp.mint(sid, 5000e6, bob);
 
         uint80 h = feed.push(1, 115 * P, WS - 10);
         vm.warp(EXPIRY - 1);
@@ -702,7 +708,7 @@ contract TrnchLspPhasedFeedEdgeCasesTest is Test {
 
         vm.warp(EXPIRY + 60);
         vm.prank(keeper);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, h1);
         vm.prank(keeper);
         lsp.settle(sid, h2);

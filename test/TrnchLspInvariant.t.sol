@@ -30,7 +30,8 @@ contract LspHandler is Test {
     bool public hintMismatch;
     bool public mintWhileCancelPending;
     bool public cancelOutsideWindow;
-    bool public zeroFallbackWhileAlive;
+    bool public secondProposal;
+    bool public roundZeroSettled;
     bool public feesAppliedOutsideWindow;
     uint256 public feesAppliedCount;
     uint256 public settledCount;
@@ -141,8 +142,12 @@ contract LspHandler is Test {
     }
 
     function proposeCancel(uint256 sSeed) external {
+        uint256 sid = _sid(sSeed);
+        bool before = lsp.series(sid).cancelProposedAt != 0;
         vm.prank(owner);
-        try lsp.proposeCancel(_sid(sSeed)) {} catch {}
+        try lsp.proposeCancel(sid) {
+            if (before) secondProposal = true;
+        } catch {}
     }
 
     function revokeCancel(uint256 sSeed) external {
@@ -156,7 +161,7 @@ contract LspHandler is Test {
         vm.prank(owner);
         try lsp.executeCancel(sid) {
             uint256 p = s.cancelProposedAt;
-            if (block.timestamp < p + 24 hours || block.timestamp > p + 72 hours || block.timestamp > s.mintClose) {
+            if (block.timestamp < p + 24 hours || block.timestamp > s.mintClose) {
                 cancelOutsideWindow = true;
             }
             cancelCount++;
@@ -196,8 +201,9 @@ contract LspHandler is Test {
         uint256 sid = _sid(sSeed);
         if (_keeperless(sid)) return;
         TrnchLsp.Series memory s = lsp.series(sid);
-        if (s.settled || block.timestamp <= s.expiry) return;
-        uint80 hint = _hintAt(s.expiry - 1 hours);
+        if (s.settled || (!s.cancelled && block.timestamp <= s.expiry)) return;
+        uint256 end = s.cancelled ? s.cancelProposedAt + 1 hours : s.expiry;
+        uint80 hint = _hintAt(end - 1 hours);
         uint256 snap = vm.snapshotState();
         vm.prank(_actor(aSeed));
         try lsp.settle(sid, hint) {}
@@ -208,7 +214,7 @@ contract LspHandler is Test {
         TrnchLsp.Series memory first = lsp.series(sid);
         vm.revertToState(snap);
         // tout autre hint (round en vigueur dans une autre phase) doit echouer ou donner le meme prix
-        uint80 alt = _altHintAt(s.expiry - 1 hours, uint16(bSeed));
+        uint80 alt = _altHintAt(end - 1 hours, uint16(bSeed));
         if (alt != hint) {
             try lsp.settle(sid, alt) {
                 if (lsp.series(sid).settlePrice != first.settlePrice) hintMismatch = true;
@@ -226,18 +232,19 @@ contract LspHandler is Test {
         uint256 sid = _sid(sSeed);
         if (_keeperless(sid)) return;
         TrnchLsp.Series memory s = lsp.series(sid);
-        if (s.settled || block.timestamp <= uint256(s.expiry) + 72 hours) return;
-        lsp.settleFallback(sid, _hintAt(s.expiry));
+        uint256 end = s.cancelled ? s.cancelProposedAt + 1 hours : s.expiry;
+        if (s.settled || block.timestamp <= end + 72 hours) return;
+        lsp.settleFallback(sid, _hintAt(end));
         settledCount++;
     }
 
-    /// Le flux du handler repond toujours : le round 0 doit etre refuse.
-    function settleFallbackZero(uint256 sSeed) external {
+    /// Le round 0 ne regle jamais, meme quand le flux repond.
+    function settleFallbackRoundZero(uint256 sSeed) external {
         uint256 sid = _sid(sSeed);
         TrnchLsp.Series memory s = lsp.series(sid);
         if (s.settled || block.timestamp <= uint256(s.expiry) + 72 hours) return;
         try lsp.settleFallback(sid, 0) {
-            zeroFallbackWhileAlive = true;
+            roundZeroSettled = true;
         } catch {}
     }
 
@@ -314,7 +321,7 @@ contract TrnchLspInvariantTest is Test {
         (starts[0], starts[1], starts[2]) = (START, START, START + 1 hours);
         (expiries[0], expiries[1], expiries[2]) = (START + 3 days, START + 4 days, START + 3 days + 1 hours);
         vm.startPrank(owner);
-        lsp.addMarket("NVDA", address(agg), 1 days, 3000, 400_000e6, 50_000e6);
+        lsp.addMarket("NVDA", address(agg), 1 days, 3000, 400_000e6, 0);
         lsp.scheduleSlots(1, starts, expiries);
         vm.stopPrank();
         uint80 r = agg.push(100e8, START - 60);
@@ -386,13 +393,14 @@ contract TrnchLspInvariantTest is Test {
     function invariant_CancelRules() public view {
         assertFalse(handler.mintWhileCancelPending(), "mint pendant une annulation en attente");
         assertFalse(handler.cancelOutsideWindow(), "annulation hors de [p + 24 h, min(p + 72 h, mintClose)]");
+        assertFalse(handler.secondProposal(), "deuxieme proposition d'annulation");
     }
 
     /// forge-config: default.invariant.runs = 256
     /// forge-config: default.invariant.depth = 120
     /// forge-config: default.invariant.fail-on-revert = true
     function invariant_FallbackAndFeeRules() public view {
-        assertFalse(handler.zeroFallbackWhileAlive(), "round 0 accepte alors que le flux repond");
+        assertFalse(handler.roundZeroSettled(), "le round 0 a regle une serie");
         assertFalse(handler.feesAppliedOutsideWindow(), "frais appliques hors de [eta, eta + 7 j]");
         assertLe(lsp.mintFeeBps(), lsp.MAX_FEE_BPS());
         assertLe(lsp.settleFeeBps(), lsp.MAX_FEE_BPS());

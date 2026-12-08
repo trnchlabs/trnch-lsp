@@ -136,7 +136,7 @@ abstract contract TrnchLspBase is Test {
         agg = new MockAggregator();
         lsp = new TrnchLsp(owner, address(usdg), feeTo);
         vm.startPrank(owner);
-        lsp.addMarket("NVDA", address(agg), 1 days, 3000, 1_000_000e6, 100_000e6);
+        lsp.addMarket("NVDA", address(agg), 1 days, 3000, 1_000_000e6, 0);
         lsp.scheduleSlots(1, _u64(START), _u64(EXPIRY));
         vm.stopPrank();
         r1 = agg.push(int256(100 * P), START - 600);
@@ -239,7 +239,7 @@ contract TrnchLspTest is TrnchLspBase {
         assertEq(m.heartbeatMax, 4 days);
         assertEq(m.bandBps, 5000);
         assertEq(m.depositCap, 5e6);
-        assertEq(m.perTxCap, 1e6);
+        assertEq(m.perAddressCap, 1e6);
         assertEq(lsp.marketCount(), 2);
     }
 
@@ -465,8 +465,6 @@ contract TrnchLspTest is TrnchLspBase {
         lsp.mint(sid, 1e6, address(0));
         vm.expectRevert(TrnchLsp.UnknownSeries.selector);
         lsp.mint(2, 1e6, alice);
-        vm.expectRevert(TrnchLsp.PerTxCapExceeded.selector);
-        lsp.mint(sid, 100_000e6 + 1, alice);
         vm.stopPrank();
         _mint(alice, sid, 1e6);
     }
@@ -474,7 +472,7 @@ contract TrnchLspTest is TrnchLspBase {
     function test_Mint_DepositCap() public {
         uint256 sid = _create();
         vm.prank(owner);
-        lsp.setCaps(1, 150e6, 100e6);
+        lsp.setCaps(1, 150e6, 0);
         _mint(alice, sid, 100e6);
         vm.prank(bob);
         vm.expectRevert(TrnchLsp.DepositCapExceeded.selector);
@@ -484,17 +482,53 @@ contract TrnchLspTest is TrnchLspBase {
         vm.prank(owner);
         lsp.setCaps(1, 0, 0);
         vm.prank(alice);
-        vm.expectRevert(TrnchLsp.PerTxCapExceeded.selector);
+        vm.expectRevert(TrnchLsp.DepositCapExceeded.selector);
         lsp.mint(sid, 1e6, alice);
         vm.prank(alice);
         lsp.recombine(sid, 100e6, alice);
         assertEq(lsp.marketOf(1).openCollateral, 50e6);
         vm.prank(owner);
-        lsp.setCaps(1, 100e6, 100e6);
+        lsp.setCaps(1, 100e6, 0);
         _mint(alice, sid, 50e6);
         TrnchLsp.Series memory s = _settleAt(sid, int256(100 * P));
         assertEq(s.collateral, 100e6);
         assertEq(lsp.marketOf(1).openCollateral, 0, "serie reglee hors encours");
+    }
+
+    /// Plafond par adresse : sur l'appelant seul ; personne ne peut remplir le plafond d'un autre ; recombiner ne le
+    /// libere pas.
+    function test_Mint_PerAddressCap() public {
+        uint256 sid = _create();
+        vm.prank(owner);
+        lsp.setCaps(1, 1_000_000e6, 100e6);
+        _fund(stranger);
+        _mint(alice, sid, 60e6);
+        vm.prank(alice);
+        vm.expectRevert(TrnchLsp.PerAddressCapExceeded.selector);
+        lsp.mint(sid, 40e6 + 1, alice);
+        // le payeur est limite meme s'il envoie a un autre receveur
+        vm.prank(alice);
+        vm.expectRevert(TrnchLsp.PerAddressCapExceeded.selector);
+        lsp.mint(sid, 40e6 + 1, bob);
+        // un tiers ne consomme pas le plafond du receveur
+        vm.prank(bob);
+        lsp.mint(sid, 100e6, alice);
+        assertEq(lsp.mintedBy(sid, alice), 60e6);
+        assertEq(lsp.mintedBy(sid, bob), 100e6);
+        _mint(alice, sid, 40e6);
+        vm.prank(bob);
+        vm.expectRevert(TrnchLsp.PerAddressCapExceeded.selector);
+        lsp.mint(sid, 1e6, stranger);
+        // recombiner ne remet pas le compteur a zero
+        vm.prank(alice);
+        lsp.recombine(sid, 200e6, alice);
+        vm.prank(alice);
+        vm.expectRevert(TrnchLsp.PerAddressCapExceeded.selector);
+        lsp.mint(sid, 1e6, alice);
+        // 0 = pas de plafond
+        vm.prank(owner);
+        lsp.setCaps(1, 1_000_000e6, 0);
+        _mint(bob, sid, 500e6);
     }
 
     function test_Mint_ClosesAtMintClose() public {
@@ -511,7 +545,7 @@ contract TrnchLspTest is TrnchLspBase {
         MockTaxToken tax = new MockTaxToken();
         TrnchLsp l2 = new TrnchLsp(owner, address(tax), feeTo);
         vm.startPrank(owner);
-        l2.addMarket("NVDA", address(agg), 1 days, 3000, 1e12, 1e12);
+        l2.addMarket("NVDA", address(agg), 1 days, 3000, 1e12, 0);
         l2.scheduleSlots(1, _u64(START), _u64(EXPIRY));
         vm.stopPrank();
         vm.warp(START + 30 minutes + 1);
@@ -607,10 +641,18 @@ contract TrnchLspTest is TrnchLspBase {
         agg.nextPhase();
         uint80 p2 = agg.push(int256(108 * P), WS + 1800);
         assertEq(p2, uint80(2 << 64) | 1);
-        agg.push(int256(112 * P), WS + 2700);
+        uint80 last = agg.push(int256(112 * P), WS + 2700);
         vm.warp(EXPIRY + 1);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, h);
-        assertEq(lsp.series(sid).settlePrice, 106 * P);
+        vm.expectRevert(TrnchLsp.HintTooLate.selector);
+        lsp.settle(sid, last);
+        // the fallback path applies after its delay, on the round in force at expiry
+        vm.warp(EXPIRY + 72 hours + 1);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
+        lsp.settleFallback(sid, h);
+        lsp.settleFallback(sid, last);
+        assertEq(lsp.series(sid).settlePrice, 112 * P);
     }
 
     function test_Settle_HintInNewPhase() public {
@@ -646,7 +688,7 @@ contract TrnchLspTest is TrnchLspBase {
         agg.nextPhase();
         uint80 h = agg.push(int256(90 * P), WS - 100);
         vm.warp(EXPIRY + 1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, old);
         lsp.settle(sid, h);
     }
@@ -743,16 +785,16 @@ contract TrnchLspTest is TrnchLspBase {
 
     // ---------------------------------------------------------------------------------------------- fallback
 
-    function test_Fallback_DeadFeedHalfHalf() public {
+    function test_Fallback_StaleRoundSettlesAtItsPrice() public {
         uint256 sid = _create();
         _mint(alice, sid, 100e6);
         vm.warp(EXPIRY + 72 hours);
         vm.expectRevert(TrnchLsp.TooEarly.selector);
         lsp.settleFallback(sid, r1);
         vm.warp(EXPIRY + 72 hours + 1);
-        // round en vigueur a l'echeance trop vieux : 0,5
+        // round en vigueur a l'echeance vieux de 4 jours mais positif : regle sur son prix (ici P0, donc 0,5)
         vm.expectEmit(true, false, false, true, address(lsp));
-        emit TrnchLsp.Settled(sid, 0, 500_000, true);
+        emit TrnchLsp.Settled(sid, 100 * P, 500_000, true);
         vm.prank(stranger);
         lsp.settleFallback(sid, r1);
         TrnchLsp.Series memory s = lsp.series(sid);
@@ -774,31 +816,37 @@ contract TrnchLspTest is TrnchLspBase {
         lsp.settleFallback(sid, late);
         vm.expectRevert(TrnchLsp.RoundMissing.selector);
         lsp.settleFallback(sid, late + 1);
-        vm.expectRevert(TrnchLsp.FeedAlive.selector);
+        vm.expectRevert(TrnchLsp.RoundMissing.selector);
         lsp.settleFallback(sid, 0);
         lsp.settleFallback(sid, h);
         assertEq(lsp.series(sid).settlePrice, 115 * P);
         assertEq(lsp.series(sid).longPayout, 750_000);
     }
 
-    function test_Fallback_ZeroRoundWhenProxyDead() public {
+    function test_Fallback_DeadProxyWaitsForNeutral() public {
         uint256 sid = _create();
         _mint(alice, sid, 10e6);
         agg.setDead(true);
         vm.warp(EXPIRY + 72 hours + 1);
         vm.expectRevert(TrnchLsp.RoundMissing.selector);
         lsp.settleFallback(sid, r1);
+        vm.expectRevert(TrnchLsp.RoundMissing.selector);
         lsp.settleFallback(sid, 0);
+        vm.warp(EXPIRY + 14 days + 1);
+        lsp.settleNeutral(sid);
         assertEq(lsp.series(sid).longPayout, 500_000);
         vm.prank(alice);
         lsp.redeem(sid, 10e6, 10e6, alice);
     }
 
-    function test_Fallback_InvalidAnswerHalfHalf() public {
+    function test_Fallback_InvalidAnswerWaitsForNeutral() public {
         uint256 sid = _create();
         uint80 h = agg.push(0, EXPIRY - 60);
         vm.warp(EXPIRY + 72 hours + 1);
+        vm.expectRevert(TrnchLsp.InvalidPrice.selector);
         lsp.settleFallback(sid, h);
+        vm.warp(EXPIRY + 14 days + 1);
+        lsp.settleNeutral(sid);
         assertEq(lsp.series(sid).longPayout, 500_000);
     }
 
@@ -826,13 +874,24 @@ contract TrnchLspTest is TrnchLspBase {
         assertEq(s.longPayout, lsp.payoutAt(120 * P, s.pMin, s.pMax));
     }
 
-    function test_Fallback_HalfOnlyWithoutFreshRound() public {
+    /// Fermeture de plusieurs jours : le dernier round positif <= echeance fait foi, meme tres vieux.
+    function test_Fallback_StalePositiveRoundBeyondHeartbeat() public {
         uint256 sid = _create();
-        uint80 h = agg.push(int256(120 * P), EXPIRY - 1 hours - 1 days - 1);
+        uint80 h = agg.push(int256(120 * P), EXPIRY - 4 days);
         vm.warp(EXPIRY + 72 hours + 1);
+        vm.expectRevert(TrnchLsp.FeedStale.selector); // settle impossible : round plus vieux que le heartbeat
+        lsp.settle(sid, h);
+        vm.warp(EXPIRY + 1);
+        vm.expectRevert(TrnchLsp.TooEarly.selector); // fallback ouvert seulement apres 72 h
         lsp.settleFallback(sid, h);
-        assertEq(lsp.series(sid).longPayout, 500_000);
-        assertEq(lsp.series(sid).settlePrice, 0);
+        vm.warp(EXPIRY + 72 hours + 1);
+        vm.expectRevert(TrnchLsp.FeedStale.selector);
+        lsp.settle(sid, h);
+        lsp.settleFallback(sid, h);
+        TrnchLsp.Series memory s = lsp.series(sid);
+        assertEq(s.settlePrice, 120 * P);
+        assertEq(s.longPayout, lsp.payoutAt(120 * P, s.pMin, s.pMax));
+        assertTrue(s.fallbackUsed);
     }
 
     function test_Neutral_TerminalPath() public {
@@ -875,8 +934,6 @@ contract TrnchLspTest is TrnchLspBase {
         lsp.settle{gas: 5_000_000}(sid, h);
         vm.expectRevert(TrnchLsp.InsufficientGas.selector);
         lsp.settleFallback{gas: 5_000_000}(sid, h);
-        vm.expectRevert(TrnchLsp.FeedAlive.selector);
-        lsp.settleFallback(sid, 0);
         vm.warp(EXPIRY + 14 days + 1);
         lsp.settleNeutral(sid);
         assertEq(lsp.series(sid).longPayout, 500_000);
@@ -893,13 +950,13 @@ contract TrnchLspTest is TrnchLspBase {
         uint80 h = agg.pushTo(2, int256(90 * P), WS - 50);
         agg.pushTo(1, int256(110 * P), EXPIRY + 600);
         vm.warp(EXPIRY + 1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, old);
         lsp.settle(sid, h);
         assertEq(lsp.series(sid).settlePrice, 90 * P); // les rounds de la phase 1 sont ignores
     }
 
-    /// La nouvelle phase demarre dans la fenetre : bascule a son round 1, jamais de NonMonotonic.
+    /// La nouvelle phase demarre dans la fenetre : settle revert.
     function test_Phase_SwitchAtRoundOneInsideWindow() public {
         uint256 sid = _create();
         uint80 h = agg.push(int256(100 * P), WS - 100);
@@ -908,8 +965,8 @@ contract TrnchLspTest is TrnchLspBase {
         agg.pushTo(2, int256(100 * P), WS + 600);
         agg.pushTo(2, int256(102 * P), WS + 2400);
         vm.warp(EXPIRY + 1);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, h);
-        assertEq(lsp.series(sid).settlePrice, (100 * P * 2400 + 102 * P * 1200) / 3600);
     }
 
     function test_Phase_SkipsEmptyPhaseAndTies() public {
@@ -921,8 +978,8 @@ contract TrnchLspTest is TrnchLspBase {
         // meme horodatage dans l'ancienne phase : la phase recente gagne
         agg.pushTo(1, int256(80 * P), WS + 1800);
         vm.warp(EXPIRY + 1);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector); // an empty phase in between does not hide the phase 3 start
         lsp.settle(sid, h);
-        assertEq(lsp.series(sid).settlePrice, 110 * P);
     }
 
     function test_Phase_OldHintRefusedAcrossEmptyPhase() public {
@@ -933,7 +990,7 @@ contract TrnchLspTest is TrnchLspBase {
         uint80 h = agg.pushTo(3, int256(95 * P), WS - 100);
         agg.pushTo(1, int256(100 * P), EXPIRY + 60); // l'ancien agregateur publie encore
         vm.warp(EXPIRY + 1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settle(sid, old);
         vm.expectRevert(TrnchLsp.RoundMissing.selector);
         lsp.settle(sid, uint80(2 << 64) | 1);
@@ -948,7 +1005,7 @@ contract TrnchLspTest is TrnchLspBase {
         agg.nextPhase();
         uint80 rNew = agg.pushTo(2, int256(115 * P), EXPIRY - 20);
         vm.warp(EXPIRY + 72 hours + 1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settleFallback(sid, rOld);
         lsp.settleFallback(sid, rNew);
         assertEq(lsp.series(sid).settlePrice, 115 * P);
@@ -960,7 +1017,7 @@ contract TrnchLspTest is TrnchLspBase {
         uint80 h2 = agg.pushTo(2, int256(110 * P), START - 300);
         agg.pushTo(1, int256(90 * P), START + 600);
         vm.warp(START + 30 minutes + 1);
-        vm.expectRevert(TrnchLsp.HintTooEarly.selector);
+        vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.createSeries(1, 0, r1);
         uint256 sid = lsp.createSeries(1, 0, h2);
         assertEq(lsp.series(sid).p0, 110 * P);
@@ -1029,48 +1086,146 @@ contract TrnchLspTest is TrnchLspBase {
 
     // ---------------------------------------------------------------------------------------------- cancel
 
+    /// Proposition, delai de 24 h, execution par n'importe qui ; le mint s'arrete.
     function test_Cancel_AfterDelayBeforeExpiry() public {
         uint256 sid = _create();
         _mint(alice, sid, 1000e6);
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
         lsp.proposeCancel(sid);
-        vm.prank(owner);
         vm.expectRevert(TrnchLsp.NoPendingCancel.selector);
         lsp.executeCancel(sid);
         uint64 t = uint64(block.timestamp);
+        uint64 mc = EXPIRY - 2 hours;
         vm.expectEmit(true, false, false, true, address(lsp));
-        emit TrnchLsp.CancelProposed(sid, t + 24 hours, t + 72 hours);
+        emit TrnchLsp.CancelProposed(sid, t + 24 hours, mc);
         vm.prank(owner);
         lsp.proposeCancel(sid);
         vm.warp(t + 24 hours - 1);
-        vm.prank(owner);
         vm.expectRevert(TrnchLsp.TooEarly.selector);
         lsp.executeCancel(sid);
         vm.warp(t + 24 hours);
         vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
-        lsp.executeCancel(sid);
-        vm.prank(owner);
         lsp.executeCancel(sid);
         TrnchLsp.Series memory s = lsp.series(sid);
         assertTrue(s.cancelled);
-        assertTrue(s.settled);
-        assertEq(s.longPayout, 500_000);
+        assertFalse(s.settled); // settles through `settle`, see test_Cancel_SettlesAtTwapOfProposalHour
+        vm.prank(alice);
+        vm.expectRevert(TrnchLsp.CancelPending.selector);
+        lsp.mint(sid, 1e6, alice);
+        vm.expectRevert(TrnchLsp.NoPendingCancel.selector);
+        lsp.executeCancel(sid);
+        vm.prank(owner);
+        vm.expectRevert(TrnchLsp.CancelAlreadyProposed.selector);
+        lsp.proposeCancel(sid);
+    }
+
+    /// Prix de l'annulation : TWAP de l'heure [T, T + 1 h] qui suit la proposition, inconnu au moment de s'engager.
+    function test_Cancel_SettlesAtTwapOfProposalHour() public {
+        uint256 sid = _create();
+        _mint(alice, sid, 1000e6);
+        vm.warp(START + 2 days);
+        uint64 t = uint64(block.timestamp);
+        uint80 g = agg.push(int256(100 * P), t - 2 hours);
+        vm.prank(owner);
+        lsp.proposeCancel(sid);
+        // les rounds de l'heure suivante ne sont pas encore connus ; apres T + 1 h plus de revocation
+        agg.push(int256(110 * P), t + 1800);
+        agg.push(int256(120 * P), t + 2700);
+        agg.push(int256(50 * P), t + 6 hours); // apres la fenetre : sans effet
+        vm.warp(t + 24 hours);
+        vm.prank(stranger);
+        lsp.executeCancel(sid);
+        vm.prank(stranger);
+        lsp.settle(sid, g);
+        TrnchLsp.Series memory s = lsp.series(sid);
+        assertTrue(s.settled && s.cancelled);
+        assertFalse(s.fallbackUsed);
+        uint256 twap = (100 * P * 1800 + 110 * P * 900 + 120 * P * 900) / 3600;
+        assertEq(s.settlePrice, twap);
+        assertEq(s.longPayout, lsp.payoutAt(twap, s.pMin, s.pMax));
+        assertEq(s.longPayout, 625_000);
         assertEq(lsp.marketOf(1).openCollateral, 0);
-        // rachat sans frais
         uint256 before = usdg.balanceOf(alice);
         vm.prank(alice);
         lsp.redeem(sid, 1000e6, 1000e6, alice);
-        assertEq(usdg.balanceOf(alice) - before, 1000e6);
-        vm.prank(alice);
+        assertEq(usdg.balanceOf(alice) - before, 1000e6); // pas de frais de reglement
         vm.expectRevert(TrnchLsp.AlreadySettled.selector);
-        lsp.mint(sid, 1e6, alice);
-        vm.warp(EXPIRY + 1);
-        vm.expectRevert(TrnchLsp.AlreadySettled.selector);
-        lsp.settle(sid, r1);
+        lsp.settle(sid, g);
+    }
+
+    function test_Cancel_PriceClampedToBand() public {
+        uint256 sid = _create();
+        vm.warp(START + 2 days);
+        uint64 t = uint64(block.timestamp);
+        uint80 g = agg.push(int256(200 * P), t - 2 hours); // au-dessus de pMax (130)
         vm.prank(owner);
-        vm.expectRevert(TrnchLsp.AlreadySettled.selector);
+        lsp.proposeCancel(sid);
+        vm.warp(t + 24 hours);
+        lsp.executeCancel(sid);
+        lsp.settle(sid, g);
+        assertEq(lsp.series(sid).settlePrice, 200 * P);
+        assertEq(lsp.series(sid).longPayout, 1e6);
+    }
+
+    /// Fenetre non calculable (flux perime) : settle revert, le repli regle sur le round en vigueur a T + 1 h, 72 h
+    /// apres la fin de la fenetre ; pas de 0,5 / 0,5 ni de blocage de 14 jours.
+    function test_Cancel_FeedStaleSettlesByFallback() public {
+        uint256 sid = _create();
+        _mint(alice, sid, 100e6);
+        vm.warp(START + 3 days); // r1 (100) date de plus d'un jour : FeedStale
+        uint64 t = uint64(block.timestamp);
+        vm.prank(owner);
+        lsp.proposeCancel(sid);
+        vm.warp(t + 24 hours);
+        lsp.executeCancel(sid);
+        vm.expectRevert(TrnchLsp.FeedStale.selector);
+        lsp.settle(sid, r1);
+        vm.expectRevert(TrnchLsp.TooEarly.selector);
+        lsp.settleFallback(sid, r1);
+        vm.warp(t + 1 hours + 72 hours + 1);
+        vm.prank(stranger);
+        lsp.settleFallback(sid, r1);
+        TrnchLsp.Series memory s = lsp.series(sid);
+        assertTrue(s.settled && s.cancelled && s.fallbackUsed);
+        assertEq(s.settlePrice, 100 * P);
+        assertEq(s.longPayout, 500_000);
+        vm.prank(alice);
+        lsp.redeem(sid, 100e6, 100e6, alice);
+        assertEq(usdg.balanceOf(address(lsp)), lsp.accruedFees());
+    }
+
+    /// Un round non positif a la fin de la fenetre : le repli revert, il reste le chemin neutre.
+    function test_Cancel_NoPositiveRoundWaitsForNeutral() public {
+        uint256 sid = _create();
+        vm.warp(START + 3 days);
+        uint64 t = uint64(block.timestamp);
+        vm.prank(owner);
+        lsp.proposeCancel(sid);
+        uint80 bad = agg.push(0, t + 10);
+        vm.warp(t + 24 hours);
+        lsp.executeCancel(sid);
+        vm.warp(t + 1 hours + 72 hours + 1);
+        vm.expectRevert(TrnchLsp.InvalidPrice.selector);
+        lsp.settleFallback(sid, bad);
+        vm.warp(EXPIRY + 14 days + 1);
+        lsp.settleNeutral(sid);
+        assertEq(lsp.series(sid).longPayout, 500_000);
+    }
+
+    /// Une seule proposition par serie : ni apres une revocation, ni plus tard.
+    function test_Cancel_OnlyOneProposalPerSeries() public {
+        uint256 sid = _create();
+        vm.prank(owner);
+        lsp.proposeCancel(sid);
+        vm.prank(owner);
+        lsp.revokeCancel(sid);
+        vm.prank(owner);
+        vm.expectRevert(TrnchLsp.CancelAlreadyProposed.selector);
+        lsp.proposeCancel(sid);
+        vm.warp(block.timestamp + 5 days);
+        vm.prank(owner);
+        vm.expectRevert(TrnchLsp.CancelAlreadyProposed.selector);
         lsp.proposeCancel(sid);
     }
 
@@ -1091,41 +1246,28 @@ contract TrnchLspTest is TrnchLspBase {
         assertEq(eta, mc);
         assertEq(deadline, mc);
         vm.warp(mc + 1);
-        vm.prank(owner);
         vm.expectRevert(TrnchLsp.TooLate.selector);
         lsp.executeCancel(sid);
-        // la proposition est caduque : le mint ne reste pas suspendu (il est ferme par mintClose de toute facon)
         (pending,,) = lsp.cancelState(sid);
         assertFalse(pending);
         vm.warp(mc);
-        vm.prank(owner);
         lsp.executeCancel(sid);
         assertTrue(lsp.series(sid).cancelled);
-        vm.warp(EXPIRY + 1 days);
-        vm.prank(owner);
-        vm.expectRevert(TrnchLsp.AlreadySettled.selector);
-        lsp.proposeCancel(sid);
     }
 
-    function test_Cancel_ProposalLapsesAfter72h() public {
+    /// Pas de caducite a 72 h : une proposition non revoquee reste executable par n'importe qui jusqu'a mintClose.
+    function test_Cancel_NoLapseBeforeMintClose() public {
         uint256 sid = _create();
         uint64 t = uint64(block.timestamp);
         vm.prank(owner);
         lsp.proposeCancel(sid);
         vm.warp(t + 72 hours + 1);
-        vm.prank(owner);
-        vm.expectRevert(TrnchLsp.TooLate.selector);
-        lsp.executeCancel(sid);
-        // caduque : plus de suspension du mint, plus de revocation possible
-        _mint(alice, sid, 10e6);
-        vm.prank(owner);
-        vm.expectRevert(TrnchLsp.NoPendingCancel.selector);
-        lsp.revokeCancel(sid);
-        // une nouvelle proposition repart de zero
-        vm.prank(owner);
-        lsp.proposeCancel(sid);
-        vm.warp(block.timestamp + 24 hours);
-        vm.prank(owner);
+        (bool pending,,) = lsp.cancelState(sid);
+        assertTrue(pending);
+        vm.prank(bob);
+        vm.expectRevert(TrnchLsp.CancelPending.selector);
+        lsp.mint(sid, 1e6, bob);
+        vm.prank(stranger);
         lsp.executeCancel(sid);
         assertTrue(lsp.series(sid).cancelled);
     }
@@ -1144,16 +1286,23 @@ contract TrnchLspTest is TrnchLspBase {
         assertEq(lsp.series(sid).collateral, 60e6);
     }
 
-    function test_Cancel_Revoke() public {
+    /// Revocation seulement pendant la premiere heure (avant que le prix de l'annulation soit connu).
+    function test_Cancel_RevokeOnlyInFirstHour() public {
         uint256 sid = _create();
         vm.prank(owner);
         vm.expectRevert(TrnchLsp.NoPendingCancel.selector);
         lsp.revokeCancel(sid);
+        uint64 t = uint64(block.timestamp);
         vm.prank(owner);
         lsp.proposeCancel(sid);
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
         lsp.revokeCancel(sid);
+        vm.warp(t + 1 hours);
+        vm.prank(owner);
+        vm.expectRevert(TrnchLsp.TooLate.selector);
+        lsp.revokeCancel(sid);
+        vm.warp(t + 1 hours - 1);
         vm.expectEmit(true, false, false, true, address(lsp));
         emit TrnchLsp.CancelRevoked(sid);
         vm.prank(owner);
@@ -1161,10 +1310,21 @@ contract TrnchLspTest is TrnchLspBase {
         (bool pending,,) = lsp.cancelState(sid);
         assertFalse(pending);
         _mint(bob, sid, 10e6);
-        vm.warp(block.timestamp + 25 hours);
-        vm.prank(owner);
+        vm.warp(t + 25 hours);
         vm.expectRevert(TrnchLsp.NoPendingCancel.selector);
         lsp.executeCancel(sid);
+    }
+
+    /// Une fois la fenetre de prix ecoulee, l'annulation ne peut plus etre retiree : pas d'option pour le Safe.
+    function test_Cancel_NoRevokeAfterPriceKnown() public {
+        uint256 sid = _create();
+        uint64 t = uint64(block.timestamp);
+        vm.prank(owner);
+        lsp.proposeCancel(sid);
+        vm.warp(t + 2 hours);
+        vm.prank(owner);
+        vm.expectRevert(TrnchLsp.TooLate.selector);
+        lsp.revokeCancel(sid);
     }
 
     // ---------------------------------------------------------------------------------------------- fees
@@ -1336,15 +1496,13 @@ contract TrnchLspTest is TrnchLspBase {
 
     // ---------------------------------------------------------------------------------------------- fenetres et frais
 
-    /// Un flux qui repond avec une phase courante vide (updatedAt == 0) est vivant : pas de 0.5 / 0.5 par le round 0.
-    function test_Fallback_ZeroRoundRefusedWhileFeedAnswers() public {
+    /// Une phase courante vide (updatedAt == 0) apres le round en vigueur : le fallback regle sur ce round.
+    function test_Fallback_EmptyCurrentPhaseUsesRoundInForce() public {
         uint256 sid = _create();
         _mint(alice, sid, 1_000e6);
         uint80 h = agg.push(int256(140 * P), WS - 10);
         agg.nextPhase();
         vm.warp(EXPIRY + 72 hours + 1);
-        vm.expectRevert(TrnchLsp.FeedAlive.selector);
-        lsp.settleFallback(sid, 0);
         lsp.settleFallback(sid, h);
         assertEq(lsp.series(sid).longPayout, 1e6);
     }

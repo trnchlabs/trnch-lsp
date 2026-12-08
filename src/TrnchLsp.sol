@@ -39,36 +39,44 @@ interface IAggregatorV3 {
  *      daylight saving) are computed off chain; this contract computes no calendar.
  *   2. `createSeries`: anyone, from start + 30 min to expiry - 27 h. Sets P0, pMin, pMax and the fees (a fee
  *      proposal that has become executable is applied first, whoever calls).
- *   3. `mint`: anyone, until `mintClose = expiry - 2 h`, except while a cancellation of the series is pending. Pays
- *      amount + mint fee, receives amount Long + amount Short.
+ *   3. `mint`: anyone, until `mintClose = expiry - 2 h`, except while a cancellation of the series is pending or
+ *      executed. Pays amount + mint fee, receives amount Long + amount Short. Capped per market (`depositCap`, open
+ *      collateral) and per address and series (`perAddressCap`, on `msg.sender` only, not lowered by
+ *      `recombine`).
  *   4. `recombine`: anyone holding both sides, any time before settlement, free, never paused.
- *   5. `settle`: anyone, after expiry. `settleFallback`: anyone, after expiry + 72 h, when `settle` is impossible.
- *      `settleNeutral`: anyone, after expiry + 14 days, if the series is still not settled: 0.5 / 0.5 (terminal path).
+ *   5. `settle`: anyone, after expiry. `settleFallback`: anyone, after expiry + 72 h, when `settle` is impossible
+ *      (market closed for days, phase change in the window...): settles on the last positive round published at or
+ *      before expiry, however old. `settleNeutral`: anyone, after expiry + 14 days, if the series is still not settled:
+ *      0.5 / 0.5 (terminal path, dead feed).
  *   6. `redeem`: anyone holding either side, after settlement, minus the settlement fee.
  *
- * Price at an instant t (canonical rule, the same for P0, settle and the fallback): among the phases of the proxy
- * (roundId = phaseId << 64 | aggregatorRoundId) up to its current phase, the phase in force at t is the most recent one
- * whose round 1 was published at or before t; the price at t is the last round of that phase published at or before t.
- * A newer phase therefore takes over from the instant its round 1 is published, and rounds that an older aggregator
- * keeps publishing afterwards are ignored. `settle` and `createSeries` take only the id of the round in force at the
- * window start; any other id reverts. The contract then walks the price changes itself until the window end. The
+ * Price at an instant t: the round in force at t is the last round of the aggregator phase (roundId = phaseId << 64 |
+ * aggregatorRoundId) published at or before t. `settle` and `createSeries` take only the id of the round in force at
+ * the window start; any other id reverts. The contract then walks the price changes itself until the window end. The
  * result is the same whoever calls. A window with no new round uses the price in force at its start for the whole
- * window (quiet market). A read that fails because the caller sent too little gas reverts, so a missing round cannot be
- * faked by starving the call.
+ * window (quiet market). One aggregator phase per window: if the proxy has a newer phase whose round 1 was published at
+ * or before the window end, `settle` and `createSeries` revert (`PhaseChange`) and `settleFallback` applies after its
+ * delay, with a round of the newest phase. A read that fails because the caller sent too little gas reverts, so a
+ * missing round cannot be faked by starving the call.
  *
  * Privileged roles (the owner, a Safe multisig; two-step ownership, renounce disabled). The owner can:
- *   - add markets, schedule slots, change a market band (series created afterwards only) and its deposit caps (caps
- *     never limit recombine, settle or redeem);
+ *   - add markets, schedule slots, change a market band (series created afterwards only) and its deposit caps
+ *     (`depositCap` per market, `perAddressCap` per address and series, 0 = none; caps never limit recombine, settle
+ *     or redeem);
  *   - propose new fees or fee recipient, applied by anyone (or by the next `createSeries`) from 24 h to 8 days after
  *     the proposal, for series created afterwards; an unapplied proposal then lapses; fees are capped at
  *     `MAX_FEE_BPS` (1 %), a constant;
  *   - pause `createSeries` and `mint` only; recombine, settle, settleFallback, redeem and transfers are never blocked;
- *   - cancel a series (corporate action, e.g. a stock split that the feed does not adjust): `proposeCancel`, then
- *     `executeCancel` between 24 h and 72 h after the proposal and never after `mintClose` (1 h before the settlement
- *     window opens); `revokeCancel` withdraws a proposal. A cancelled series settles at 0.5 / 0.5 with no settlement
- *     fee. Every created series can be cancelled: a proposal made right after creation is executable for at least
- *     1 h. This power can move value between Long and Short holders of that series; its 24 h delay lets holders exit
- *     by recombining, and minting of the series is suspended while a proposal is pending.
+ *   - cancel a series (corporate action, e.g. a stock split that the feed does not adjust): `proposeCancel` (once per
+ *     series, ever), then `executeCancel` (callable by anyone) from 24 h after the proposal until `mintClose` (1 h
+ *     before the settlement window opens); `revokeCancel` withdraws a proposal for good, only during the first hour
+ *     after it. A cancelled series is settled by `settle` (anyone) at the TWAP of the hour that starts at the
+ *     proposal, clamped to the band, with no settlement fee, a price unknown when the owner commits and already past
+ *     when it can no longer revoke; if the window cannot be walked, `settleFallback` uses the round in force at the
+ *     window end 72 h later, and `settleNeutral` (0.5 / 0.5) is the last resort after 14 days. Every created series
+ *     can be cancelled: a proposal made right after creation is executable for at least 1 h. This power can move
+ *     value between Long and Short holders of that series; its 24 h delay lets holders exit by recombining, and
+ *     minting of the series is suspended while a proposal is pending or executed.
  * The owner cannot move collateral, change a created series, or touch a settlement. Fees accrue in the contract and
  * `sweepFees` (anyone) sends them to the fee recipient.
  *
@@ -122,8 +130,6 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     uint64 public constant NEUTRAL_DELAY = 14 days;
     /// @notice A fee proposal can be applied during this long after its delay, then it lapses.
     uint64 public constant FEE_PROPOSAL_WINDOW = 7 days;
-    /// @notice A cancellation can be executed during this long after its delay, then the proposal lapses.
-    uint64 public constant CANCEL_WINDOW = 48 hours;
     /// @notice Most rounds walked inside one window.
     uint256 public constant MAX_ROUNDS = 200;
     /// @notice Most slots scheduled in one call.
@@ -139,7 +145,7 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         uint32 heartbeatMax;
         uint16 bandBps;
         uint256 depositCap;
-        uint256 perTxCap;
+        uint256 perAddressCap;
         /// Collateral of the unsettled series of this market (counted against `depositCap`).
         uint256 openCollateral;
     }
@@ -162,6 +168,7 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         bool settled;
         bool fallbackUsed;
         bool cancelled;
+        bool cancelRevoked;
         uint64 cancelProposedAt;
         address longToken;
         address shortToken;
@@ -219,6 +226,8 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     mapping(uint256 seriesId => Series) private _series;
     /// @notice Series id of a slot, 0 when not created.
     mapping(uint256 marketId => mapping(uint256 slotIndex => uint256 seriesId)) public seriesBySlot;
+    /// @notice Total minted in a series by an address as `msg.sender`. Recombining does not lower it.
+    mapping(uint256 seriesId => mapping(address account => uint256)) public mintedBy;
 
     // ----------------------------------------------------------------------------------------------------------------
     // Events
@@ -231,10 +240,10 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         uint32 heartbeatMax,
         uint16 bandBps,
         uint256 depositCap,
-        uint256 perTxCap
+        uint256 perAddressCap
     );
     event BandUpdated(uint256 indexed marketId, uint16 bandBps);
-    event CapsUpdated(uint256 indexed marketId, uint256 depositCap, uint256 perTxCap);
+    event CapsUpdated(uint256 indexed marketId, uint256 depositCap, uint256 perAddressCap);
     event SlotsScheduled(uint256 indexed marketId, uint256 firstIndex, uint256 count);
     event SeriesCreated(
         uint256 indexed seriesId,
@@ -296,7 +305,7 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     error IsPaused();
     error MintClosed();
     error BelowMinimum();
-    error PerTxCapExceeded();
+    error PerAddressCapExceeded();
     error DepositCapExceeded();
     error TransferShortfall();
     error ZeroAmount();
@@ -307,6 +316,8 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     error FeesExpired();
     error NoPendingCancel();
     error CancelPending();
+    error CancelAlreadyProposed();
+    error PhaseChange();
     error HintTooEarly();
     error HintTooLate();
     error RoundMissing();
@@ -315,7 +326,6 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     error NonMonotonic();
     error TooManyRounds();
     error InsufficientGas();
-    error FeedAlive();
     error BadPriceRange();
     error CollateralExceeded();
 
@@ -340,7 +350,7 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         uint32 heartbeatMax,
         uint16 bandBps,
         uint256 depositCap,
-        uint256 perTxCap
+        uint256 perAddressCap
     ) external onlyOwner returns (uint256 marketId) {
         uint256 len = bytes(symbol).length;
         if (len == 0 || len > 16) revert BadSymbol();
@@ -354,8 +364,8 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         m.heartbeatMax = heartbeatMax;
         m.bandBps = bandBps;
         m.depositCap = depositCap;
-        m.perTxCap = perTxCap;
-        emit MarketAdded(marketId, symbol, feed, heartbeatMax, bandBps, depositCap, perTxCap);
+        m.perAddressCap = perAddressCap;
+        emit MarketAdded(marketId, symbol, feed, heartbeatMax, bandBps, depositCap, perAddressCap);
     }
 
     /// @notice Changes the band of a market, for series created afterwards. Existing series keep their range.
@@ -366,12 +376,13 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         emit BandUpdated(marketId, bandBps);
     }
 
-    /// @notice Raises or lowers the deposit caps of a market, at any time. Caps only limit `mint`.
-    function setCaps(uint256 marketId, uint256 depositCap, uint256 perTxCap) external onlyOwner {
+    /// @notice Raises or lowers the deposit caps of a market, at any time. Caps only limit `mint`. `perAddressCap` is
+    /// per series and address, 0 = no cap.
+    function setCaps(uint256 marketId, uint256 depositCap, uint256 perAddressCap) external onlyOwner {
         Market storage m = _market(marketId);
         m.depositCap = depositCap;
-        m.perTxCap = perTxCap;
-        emit CapsUpdated(marketId, depositCap, perTxCap);
+        m.perAddressCap = perAddressCap;
+        emit CapsUpdated(marketId, depositCap, perAddressCap);
     }
 
     /**
@@ -454,37 +465,45 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
 
     /**
      * @notice Starts the cancellation of a series (corporate action). Privileged: see the contract notice. Executable
-     * from 24 h to 72 h after the proposal and never after `mintClose`; refused when that range is empty. Minting of
-     * the series is suspended while the proposal is pending.
-     * @dev Calling it again restarts the delay.
+     * by anyone from 24 h after the proposal until `mintClose`; refused when that range is empty. Minting of the
+     * series is suspended while the proposal is pending. One proposal per series, ever. The cancellation price is the
+     * TWAP of the hour that starts at the proposal, unknown when the owner commits.
      */
     function proposeCancel(uint256 seriesId) external onlyOwner {
         Series storage s = _seriesOf(seriesId);
         if (s.settled) revert AlreadySettled();
+        if (s.cancelProposedAt != 0) revert CancelAlreadyProposed();
         uint64 eta = uint64(block.timestamp) + TIMELOCK;
         if (eta > s.mintClose) revert TooLate();
         s.cancelProposedAt = uint64(block.timestamp);
-        emit CancelProposed(seriesId, eta, _cancelDeadline(s));
+        emit CancelProposed(seriesId, eta, s.mintClose);
     }
 
-    /// @notice Withdraws a cancellation proposal; minting resumes.
+    /// @notice Withdraws a cancellation proposal, only during the first hour after it (before the price window ends);
+    /// minting resumes. The series cannot be proposed for cancellation again.
     function revokeCancel(uint256 seriesId) external onlyOwner {
         Series storage s = _seriesOf(seriesId);
         if (s.settled) revert AlreadySettled();
-        if (!_cancelPending(s)) revert NoPendingCancel();
-        s.cancelProposedAt = 0;
+        if (s.cancelled || !_cancelPending(s)) revert NoPendingCancel();
+        if (block.timestamp >= uint256(s.cancelProposedAt) + SETTLE_WINDOW) revert TooLate();
+        s.cancelRevoked = true;
         emit CancelRevoked(seriesId);
     }
 
-    /// @notice Cancels a series at 0.5 / 0.5, from 24 h to 72 h after the proposal and never after `mintClose`.
-    function executeCancel(uint256 seriesId) external onlyOwner {
+    /**
+     * @notice Cancels a series. Anyone, from 24 h after the proposal until `mintClose` (a proposal not revoked in its
+     * first hour is bound to be executed: nobody can let it lapse by waiting). Minting stops at once. The series then
+     * settles through `settle` (anyone) at the TWAP of the hour that starts at the proposal, clamped to the band,
+     * with no settlement fee; through `settleFallback` on the round in force at the window end when `settle` cannot
+     * run; at 0.5 / 0.5 through `settleNeutral` as the last resort.
+     */
+    function executeCancel(uint256 seriesId) external {
         Series storage s = _seriesOf(seriesId);
         if (s.settled) revert AlreadySettled();
-        if (s.cancelProposedAt == 0) revert NoPendingCancel();
+        if (s.cancelProposedAt == 0 || s.cancelRevoked || s.cancelled) revert NoPendingCancel();
         if (block.timestamp < s.cancelProposedAt + TIMELOCK) revert TooEarly();
-        if (block.timestamp > _cancelDeadline(s)) revert TooLate();
+        if (block.timestamp > s.mintClose) revert TooLate();
         s.cancelled = true;
-        _settleWith(s, 0, ONE / 2);
         emit CancelExecuted(seriesId);
     }
 
@@ -556,11 +575,14 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         Series storage s = _seriesOf(seriesId);
         if (s.settled) revert AlreadySettled();
         if (block.timestamp >= s.mintClose) revert MintClosed();
-        if (_cancelPending(s)) revert CancelPending();
+        if (s.cancelled || _cancelPending(s)) revert CancelPending();
         if (amount < MIN_MINT) revert BelowMinimum();
         Market storage m = _markets[s.marketId];
-        if (amount > m.perTxCap) revert PerTxCapExceeded();
         if (m.openCollateral + amount > m.depositCap) revert DepositCapExceeded();
+        uint256 cap = m.perAddressCap;
+        uint256 got = mintedBy[seriesId][msg.sender] + amount;
+        if (cap != 0 && got > cap) revert PerAddressCapExceeded();
+        mintedBy[seriesId][msg.sender] = got;
 
         uint256 fee = _ceilBps(amount, s.mintFeeBps);
         uint256 total = amount + fee;
@@ -591,50 +613,45 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     }
 
     /**
-     * @notice Settles a series on the TWAP of the last hour before expiry. Anyone, after expiry.
-     * @param startRoundId Id of the round in force at `expiry - 1 h` under the canonical rule (contract notice).
+     * @notice Settles a series on the TWAP of the last hour before expiry. Anyone, after expiry. A cancelled series
+     * settles at once on the TWAP of the hour that starts at the cancellation proposal, clamped to the band.
+     * @param startRoundId Id of the round in force at the window start (`expiry - 1 h`, or the proposal time when
+     * cancelled) under the canonical rule (contract notice).
      */
     function settle(uint256 seriesId, uint80 startRoundId) external nonReentrant {
         Series storage s = _seriesOf(seriesId);
         if (s.settled) revert AlreadySettled();
-        if (block.timestamp <= s.expiry) revert TooEarly();
-        uint256 price = _twap(s.feed, s.heartbeatMax, s.expiry - SETTLE_WINDOW, s.expiry, startRoundId);
+        (uint256 start, uint256 end) = _window(s);
+        if (!s.cancelled && block.timestamp <= end) revert TooEarly();
+        uint256 price = _twap(s.feed, s.heartbeatMax, start, end, startRoundId);
         _settleWith(s, price, payoutAt(price, s.pMin, s.pMax));
         emit Settled(seriesId, price, s.longPayout, false);
     }
 
     /**
-     * @notice Last-resort settlement when `settle` is impossible (feed dead, sequencer down, window not walkable).
-     * Anyone, after expiry + 72 h, as long as the series is not settled.
-     * @param roundId The round in force at expiry under the canonical rule (see the contract notice); any other id
-     * reverts. Its price is used when it is positive and passes the freshness rule of `settle` (published at most
-     * `heartbeatMax` before the settlement window start); otherwise no valid round exists in
-     * [expiry - heartbeatMax, expiry] and the payout is 0.5 / 0.5. Pass 0 only when the feed itself no longer answers
-     * `latestRoundData` (the call reverts): the payout is then 0.5 / 0.5. A feed that answers, even with an empty
-     * current phase (`updatedAt == 0`), reverts `FeedAlive`; pass the round in force at expiry instead.
+     * @notice Settlement when `settle` is impossible (market closed several days, sequencer down, phase change inside
+     * the window, window not walkable). Anyone, 72 h after the window end (expiry, or the end of the cancellation hour
+     * when the series is cancelled), as long as the series is not settled.
+     * @param roundId The last round published at or before the window end (the round in force there under the
+     * canonical rule); any other id reverts. Its price is used if positive, however old; otherwise this reverts and
+     * `settleNeutral` remains. A feed that no longer answers reverts too: `settleNeutral` after 14 days.
      */
     function settleFallback(uint256 seriesId, uint80 roundId) external nonReentrant {
         Series storage s = _seriesOf(seriesId);
         if (s.settled) revert AlreadySettled();
-        if (block.timestamp <= uint256(s.expiry) + FALLBACK_DELAY) revert TooEarly();
-        uint256 price;
-        uint256 lp = ONE / 2;
-        if (roundId == 0) {
-            (bool ok,,) = _latest(s.feed);
-            if (ok) revert FeedAlive();
-        } else {
-            (Round memory r,) = _inForce(s.feed, roundId, s.expiry);
-            if (r.answer > 0 && r.at + s.heartbeatMax >= s.expiry - SETTLE_WINDOW) {
-                price = uint256(r.answer);
-                lp = payoutAt(price, s.pMin, s.pMax);
-            }
-        }
-        _settleFallbackWith(seriesId, s, price, lp);
+        (, uint256 end) = _window(s);
+        if (block.timestamp <= end + FALLBACK_DELAY) revert TooEarly();
+        Round memory r = _inForce(s.feed, roundId, end, end);
+        if (r.answer <= 0) revert InvalidPrice();
+        uint256 price = uint256(r.answer);
+        _settleFallbackWith(seriesId, s, price, payoutAt(price, s.pMin, s.pMax));
     }
 
     /**
-     * @notice Terminal path: a series still not settled 14 days after expiry (window not walkable, feed that burns all
-     * gas, more than `MAX_ROUNDS` rounds...) settles at 0.5 / 0.5. Anyone.
+     * @notice Terminal path: a series still not settled 14 days after expiry (dead feed, window not walkable, feed that
+     * burns all gas, more than `MAX_ROUNDS` rounds...) settles at 0.5 / 0.5, a cancelled one included. Anyone.
+     * @dev It does not check that `settle` or `settleFallback` would have worked: a series that nobody settled in 14
+     * days (while both paths were open) is settled neutral by the first caller. See SECURITY.md.
      */
     function settleNeutral(uint256 seriesId) external nonReentrant {
         Series storage s = _seriesOf(seriesId);
@@ -689,8 +706,8 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     /// @notice Cancellation state: pending (minting suspended), executable from `executableAt` to `deadline`.
     function cancelState(uint256 seriesId) external view returns (bool pending, uint64 executableAt, uint64 deadline) {
         Series storage s = _seriesOf(seriesId);
-        if (s.cancelProposedAt == 0 || s.settled) return (false, 0, 0);
-        return (_cancelPending(s), s.cancelProposedAt + TIMELOCK, _cancelDeadline(s));
+        if (s.cancelProposedAt == 0 || s.cancelRevoked || s.settled) return (false, 0, 0);
+        return (_cancelPending(s), s.cancelProposedAt + TIMELOCK, s.mintClose);
     }
 
     /// @notice USDG to approve and pay for `amount` pairs, and the fee inside it.
@@ -752,14 +769,15 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         emit Settled(seriesId, price, lp, true);
     }
 
-    /// @dev A cancellation proposal is pending until it is executed, revoked or past its deadline.
+    /// @dev A cancellation proposal is pending until it is revoked or past its deadline (it stays so once executed).
     function _cancelPending(Series storage s) private view returns (bool) {
-        return s.cancelProposedAt != 0 && block.timestamp <= _cancelDeadline(s);
+        return s.cancelProposedAt != 0 && !s.cancelRevoked && block.timestamp <= s.mintClose;
     }
 
-    function _cancelDeadline(Series storage s) private view returns (uint64) {
-        uint64 d = s.cancelProposedAt + TIMELOCK + CANCEL_WINDOW;
-        return d < s.mintClose ? d : s.mintClose;
+    /// @dev Price window: the last hour before expiry, or the hour that starts at the cancellation proposal.
+    function _window(Series storage s) private view returns (uint256 start, uint256 end) {
+        if (s.cancelled) return (s.cancelProposedAt, uint256(s.cancelProposedAt) + SETTLE_WINDOW);
+        return (uint256(s.expiry) - SETTLE_WINDOW, s.expiry);
     }
 
     function _settleWith(Series storage s, uint256 price, uint256 lp) private {
@@ -806,22 +824,22 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     /**
      * @dev Time-weighted average of the feed over [windowStart, windowEnd]. `hint` must be the round in force at
      * `windowStart` under the canonical rule, not older than `heartbeatMax`. The price changes inside the window are
-     * then walked in order; each price counts until the next one, the last one until `windowEnd`.
+     * then walked in order; each price counts until the next one, the last one until `windowEnd`. One aggregator
+     * phase only: reverts `PhaseChange` if the proxy moved to a new phase at or before `windowEnd`.
      */
     function _twap(address feed, uint256 heartbeatMax, uint256 windowStart, uint256 windowEnd, uint80 hint)
         private
         view
         returns (uint256)
     {
-        (Round memory cur, Round[] memory firsts) = _inForce(feed, hint, windowStart);
+        Round memory cur = _inForce(feed, hint, windowStart, windowEnd);
         if (cur.at + heartbeatMax < windowStart) revert FeedStale();
         if (cur.answer <= 0) revert InvalidPrice();
 
-        uint256 base = uint256(hint) >> 64;
         uint256 t = windowStart;
         uint256 sum;
         for (uint256 i;; ++i) {
-            Round memory nxt = _next(feed, cur, firsts, base);
+            Round memory nxt = _next(feed, cur);
             if (nxt.at == 0 || nxt.at > windowEnd) break;
             if (i == MAX_ROUNDS) revert TooManyRounds();
             if (nxt.answer <= 0) revert InvalidPrice();
@@ -834,44 +852,29 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     }
 
     /**
-     * @dev Checks that `id` is the round in force at `t` under the canonical rule and returns it, with round 1 of each
-     * phase above it up to the proxy's current phase. Reverts `HintTooLate` if published after `t`, `HintTooEarly` if
-     * a newer phase or a later round of its phase was already published at `t`.
+     * @dev Checks that `id` is the round in force at `t` and returns it: published at or before `t` (`HintTooLate`),
+     * with no later round of its phase published at or before `t` (`HintTooEarly`). Reverts `PhaseChange` if the
+     * proxy has a newer phase whose round 1 was published at or before `end`.
      */
-    function _inForce(address feed, uint80 id, uint256 t) private view returns (Round memory r, Round[] memory firsts) {
+    function _inForce(address feed, uint80 id, uint256 t, uint256 end) private view returns (Round memory r) {
         r = _read(feed, id);
         if (r.at == 0) revert RoundMissing();
         if (r.at > t) revert HintTooLate();
-        uint256 base = uint256(id) >> 64;
         (bool ok, uint256 last,) = _latest(feed);
         if (!ok) revert RoundMissing();
-        firsts = new Round[](last > base ? last - base : 0);
-        for (uint256 k; k < firsts.length; ++k) {
-            firsts[k] = _read(feed, uint80(((base + 1 + k) << 64) | 1));
-            if (firsts[k].at != 0 && firsts[k].at <= t) revert HintTooEarly();
+        uint256 base = uint256(id) >> 64;
+        for (uint256 k = base + 1; k <= last; ++k) {
+            uint256 at = _read(feed, uint80((k << 64) | 1)).at;
+            if (at != 0 && at <= end) revert PhaseChange();
         }
-        uint256 nextAt = _next(feed, r, firsts, base).at;
+        uint256 nextAt = _next(feed, r).at;
         if (nextAt != 0 && nextAt <= t) revert HintTooEarly();
     }
 
-    /**
-     * @dev The next price change after `cur`: round 1 of the newer phase that publishes first (ties: the newest), if
-     * not after the successor of `cur` in its own phase; else that successor. `at == 0` when none. `firsts[k]` is
-     * round 1 of phase `base + 1 + k`.
-     */
-    function _next(address feed, Round memory cur, Round[] memory firsts, uint256 base)
-        private
-        view
-        returns (Round memory r)
-    {
+    /// @dev The successor of `cur` in its phase; `at == 0` when none.
+    function _next(address feed, Round memory cur) private view returns (Round memory r) {
         if (uint64(cur.id) != type(uint64).max) r = _read(feed, cur.id + 1);
         if (r.at != 0 && r.at < cur.at) revert NonMonotonic();
-        Round memory take;
-        for (uint256 k = (uint256(cur.id) >> 64) - base; k < firsts.length; ++k) {
-            uint256 at = firsts[k].at;
-            if (at != 0 && (take.at == 0 || at <= take.at)) take = firsts[k];
-        }
-        if (take.at != 0 && (r.at == 0 || take.at <= r.at)) r = take;
     }
 
     /**

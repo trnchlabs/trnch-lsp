@@ -24,7 +24,7 @@ contract DeployTestnetTest is Test {
         vm.setEnv("LSP_HEARTBEATS", "86400,86400");
         vm.setEnv("LSP_BANDS_BPS", "3000,3000");
         vm.setEnv("LSP_DEPOSIT_CAPS", "10000000000,10000000000");
-        vm.setEnv("LSP_PER_TX_CAPS", "1000000000,1000000000");
+        vm.setEnv("LSP_PER_ADDRESS_CAPS", "1000000000,1000000000");
         vm.setEnv("LSP_SLOT_STARTS", vm.toString(block.timestamp + 1 days));
         vm.setEnv("LSP_SLOT_EXPIRIES", vm.toString(block.timestamp + 6 days));
 
@@ -49,7 +49,7 @@ contract DeployTestnetTest is Test {
         vm.setEnv("LSP_HEARTBEATS", "86400");
         vm.setEnv("LSP_BANDS_BPS", "3000");
         vm.setEnv("LSP_DEPOSIT_CAPS", "10000000000");
-        vm.setEnv("LSP_PER_TX_CAPS", "1000000000");
+        vm.setEnv("LSP_PER_ADDRESS_CAPS", "1000000000");
         vm.setEnv("LSP_SLOT_STARTS", vm.toString(block.timestamp + 1 days));
         vm.setEnv("LSP_SLOT_EXPIRIES", vm.toString(block.timestamp + 6 days));
         TrnchLsp lsp = new DeployTestnet().run();

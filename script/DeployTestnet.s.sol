@@ -23,7 +23,7 @@ import {MockUSDG, MockFeed} from "./mocks/TestnetMocks.sol";
  *   LSP_HEARTBEATS      max heartbeat in seconds of each feed
  *   LSP_BANDS_BPS       half band of each market in bps (3000 = +/-30 %)
  *   LSP_DEPOSIT_CAPS    deposit cap of each market, USDG base units (6 decimals)
- *   LSP_PER_TX_CAPS     per-transaction cap of each market, USDG base units
+ *   LSP_PER_ADDRESS_CAPS     per-address cap per series of each market, USDG base units (0 = none)
  * Mocks (no testnet USDG or Chainlink stock feed address is known): set LSP_MOCKS=1 to deploy a MockUSDG (free mint)
  * and one MockFeed per market (price set by the Safe via `setPrice`). Then LSP_USDG and LSP_FEEDS are ignored and
  * LSP_MOCK_PRICES (8 decimals, e.g. 18000000000 = 180 USD, one per market) is required. Chain 46630 only.
@@ -45,7 +45,7 @@ contract DeployTestnet is Script {
         uint256[] heartbeats;
         uint256[] bands;
         uint256[] depositCaps;
-        uint256[] perTxCaps;
+        uint256[] perAddressCaps;
         uint256[] slotStarts;
         uint256[] slotExpiries;
     }
@@ -82,7 +82,7 @@ contract DeployTestnet is Script {
                 uint32(p.heartbeats[i]),
                 uint16(p.bands[i]),
                 p.depositCaps[i],
-                p.perTxCaps[i]
+                p.perAddressCaps[i]
             );
             console.log("market id:", id);
             console.log("  symbol:", p.symbols[i]);
@@ -118,7 +118,7 @@ contract DeployTestnet is Script {
         p.heartbeats = vm.envUint("LSP_HEARTBEATS", ",");
         p.bands = vm.envUint("LSP_BANDS_BPS", ",");
         p.depositCaps = vm.envUint("LSP_DEPOSIT_CAPS", ",");
-        p.perTxCaps = vm.envUint("LSP_PER_TX_CAPS", ",");
+        p.perAddressCaps = vm.envUint("LSP_PER_ADDRESS_CAPS", ",");
         p.slotStarts = vm.envOr("LSP_SLOT_STARTS", ",", new uint256[](0));
         p.slotExpiries = vm.envOr("LSP_SLOT_EXPIRIES", ",", new uint256[](0));
 
@@ -126,8 +126,8 @@ contract DeployTestnet is Script {
         uint256 n = p.symbols.length;
         require(n != 0, "no market");
         require(
-            (p.mocks ? p.mockPrices.length == n : p.feeds.length == n) && p.heartbeats.length == n && p.bands.length == n && p.depositCaps.length == n
-                && p.perTxCaps.length == n,
+            (p.mocks ? p.mockPrices.length == n : p.feeds.length == n) && p.heartbeats.length == n
+                && p.bands.length == n && p.depositCaps.length == n && p.perAddressCaps.length == n,
             "market lists differ in length"
         );
         require(p.slotStarts.length == p.slotExpiries.length, "slot lists differ in length");

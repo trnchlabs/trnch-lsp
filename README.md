@@ -22,7 +22,30 @@ before settlement.
 | `MockFeed` NVDA (market 2) | [`0x85cC8f0c298A672B0D150a83A30e072f45b3F304`](https://explorer.testnet.chain.robinhood.com/address/0x85cC8f0c298A672B0D150a83A30e072f45b3F304) |
 | `MockFeed` AAPL (market 3) | [`0x230e9D6EdB50Fb70f1C2a99BAA6FB48835E260b2`](https://explorer.testnet.chain.robinhood.com/address/0x230e9D6EdB50Fb70f1C2a99BAA6FB48835E260b2) |
 
-Test deployment only: mock collateral and mock price feeds, owner is a testnet-only wallet. Not the mainnet setup.
+Test deployment only: mock collateral and mock price feeds, owner is a testnet-only key. Not the mainnet setup. These addresses run the code before the security review fix; a redeploy follows.
+
+Mainnet owner: a Safe multisig. On testnet the owner is a server key held by trnch, not a multisig: treat every
+owner power below as a single-key power there.
+
+Caps: `depositCap` limits the open collateral of a market; `perAddressCap` (0 = none) limits what one address can mint
+per series, counted on `msg.sender` only (nobody can fill someone else's cap), and recombining does not lower it. A
+future zap or router that mints for users shares one cap as `msg.sender` and will need explicit handling.
+
+Cancellation (corporate action the feed does not adjust, such as a split): the owner proposes it once per series. It
+can be revoked only during the first hour; from 24 h after the proposal until `mintClose`, anyone can execute it, and a
+proposal cannot lapse by waiting. Minting stops while it is pending or executed. The series then settles through
+`settle` at the TWAP of the hour that starts at the proposal (a price unknown when the owner commits, already past
+when revoking is no longer possible), clamped to the band, with no settlement fee. If that window cannot be walked,
+`settleFallback` settles 72 h after the window end on the round in force there, if positive; 0.5 / 0.5 only through
+`settleNeutral`, 14 days after expiry.
+
+Fallback: when `settle` is impossible (market closed for days, phase change inside the window), `settleFallback`, 72 h
+after expiry, settles on the last positive round published at or before expiry. `settleNeutral` (0.5 / 0.5) is the
+last resort for a dead feed, 14 days after expiry; it does not check that the other paths were impossible, so keepers
+should settle within 14 days.
+
+Any Long / Short pool or hook (none in this repository yet) must stop swaps from `expiry - SETTLE_WINDOW` (1 h before
+expiry) and whenever a cancellation is pending or executed.
 
 Security model, trust assumptions, invariants and audits: [SECURITY.md](SECURITY.md).
 
@@ -51,7 +74,7 @@ export LSP_FEEDS=<NVDA feed>,<TSLA feed>
 export LSP_HEARTBEATS=86400,86400
 export LSP_BANDS_BPS=3000,3000
 export LSP_DEPOSIT_CAPS=10000000000,10000000000   # USDG base units (6 decimals)
-export LSP_PER_TX_CAPS=1000000000,1000000000
+export LSP_PER_ADDRESS_CAPS=1000000000,1000000000   # per address and series, 0 = no cap
 # optional, applied to every market (unix time, in the future):
 # export LSP_SLOT_STARTS=...  LSP_SLOT_EXPIRIES=...
 
