@@ -105,5 +105,12 @@ fees): `test/TrnchLspEdgeCases.t.sol`.
 - Internal reviews, multi-pass: two independent passes following the Pashov Audit Group x-ray method and one pass
   following the z0r0z method. Status: no open issue. Residual risks are listed above as trust
   assumptions.
+- 2026-12-13, after five days of continuous testnet runs (526 runs since 2026-12-08, 2,433 transactions, none failed):
+  two new independent passes (x-ray and z0r0z methods) on the code with `redeemFor` and `redeemForMany`. No Critical,
+  High or Medium issue. Fixed: the owner could revoke a cancel proposal until the last second of the price hour it
+  settles at; revoke is now limited to the first 5 minutes (`CANCEL_REVOKE_WINDOW`). Accepted and operational: a keeper
+  settles every series and executes every cancel proposal within the hour (otherwise, after 72 h, the first caller can
+  choose between `settle` and `settleFallback`); `depositCap` is a launch limiter shared by every address; a keeper
+  simulates a `redeemForMany` batch before sending it. Regression and fuzz tests: `test/review/`.
 - Rollout: testnet first, monitored continuously for several days, then
   a new review before a mainnet beta.

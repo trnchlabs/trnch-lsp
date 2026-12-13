@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {TrnchLsp} from "../src/TrnchLsp.sol";
 import {TrnchLspToken} from "../src/TrnchLspToken.sol";
 import {MockUSDG, MockAggregator} from "./TrnchLsp.t.sol";
+import {MockVault} from "./TrnchLspRedeemFor.t.sol";
 
 /// @dev Acteurs aleatoires : mint, recombine, prix, phases qui se chevauchent, temps, reglement (deux appelants et un
 /// hint d'une autre phase), repli (dont le round 0 sur un flux vivant), reglement neutre, annulation (proposition,
@@ -27,6 +28,11 @@ contract LspHandler is Test {
     uint256 public totalOut;
     bool public mintAfterClose;
     bool public callerMismatch;
+    bool public keeperReceived; // vrai si un non-holder recoit de l'USDG d'un redeemFor
+    uint256 public redeemForCount;
+    address internal keeper;
+    MockVault internal vault;
+    bool public vaultConverted; // vrai si redeemFor touche un detenteur avec code
     bool public hintMismatch;
     bool public mintWhileCancelPending;
     bool public cancelOutsideWindow;
@@ -51,6 +57,8 @@ contract LspHandler is Test {
     ) {
         (lsp, usdg, agg, sids, owner) = (lsp_, usdg_, agg_, sids_, owner_);
         actors = [makeAddr("a0"), makeAddr("a1"), makeAddr("a2")];
+        keeper = makeAddr("keeper");
+        vault = new MockVault();
         for (uint256 i; i < 3; ++i) {
             usdg.mint(actors[i], 1e15);
             vm.prank(actors[i]);
@@ -59,6 +67,10 @@ contract LspHandler is Test {
         roundIds.push(firstRound);
         roundAts.push(firstAt);
         roundPhases.push(1);
+    }
+
+    function vaultAddr() external view returns (address) {
+        return address(vault);
     }
 
     function actorCount() external pure returns (uint256) {
@@ -124,6 +136,57 @@ contract LspHandler is Test {
         vm.prank(a);
         lsp.redeem(sid, lAmt, sAmt, a);
         _out(a, usdg.balanceOf(a) - before);
+    }
+
+    /// Un appelant quelconque (acteur ou keeper) rachete pour un ou deux holders : seuls les holders listes recoivent
+    /// de l'USDG, jamais l'appelant en tant que tel, ni un acteur hors liste, ni le keeper.
+    function redeemFor(uint256 cSeed, uint256 hSeed, uint256 sSeed, bool many) external {
+        address caller = cSeed % 4 == 3 ? keeper : _actor(cSeed);
+        uint256 sid = _sid(sSeed);
+        TrnchLsp.Series memory s = lsp.series(sid);
+        if (!s.settled) return;
+        address h0 = _actor(hSeed);
+        address h1 = _actor(hSeed % 3 + 1);
+        uint256 vl = TrnchLspToken(s.longToken).balanceOf(address(vault));
+        uint256 vs = TrnchLspToken(s.shortToken).balanceOf(address(vault));
+        uint256 vu = usdg.balanceOf(address(vault));
+        uint256[4] memory before_;
+        for (uint256 i; i < 3; ++i) {
+            before_[i] = usdg.balanceOf(actors[i]);
+        }
+        before_[3] = usdg.balanceOf(keeper);
+        vm.prank(caller);
+        if (many) {
+            address[] memory hs = new address[](4);
+            (hs[0], hs[1], hs[2], hs[3]) = (h0, h1, address(0), address(vault));
+            lsp.redeemForMany(sid, hs);
+        } else {
+            if (TrnchLspToken(s.longToken).balanceOf(h0) + TrnchLspToken(s.shortToken).balanceOf(h0) == 0) return;
+            lsp.redeemFor(sid, h0);
+        }
+        if (
+            TrnchLspToken(s.longToken).balanceOf(address(vault)) != vl
+                || TrnchLspToken(s.shortToken).balanceOf(address(vault)) != vs || usdg.balanceOf(address(vault)) != vu
+        ) vaultConverted = true;
+        redeemForCount++;
+        for (uint256 i; i < 3; ++i) {
+            uint256 d = usdg.balanceOf(actors[i]) - before_[i];
+            bool listed = actors[i] == h0 || (many && actors[i] == h1);
+            if (d != 0 && !listed) keeperReceived = true;
+            _out(actors[i], d);
+        }
+        if (usdg.balanceOf(keeper) != before_[3]) keeperReceived = true;
+    }
+
+    /// Un acteur depose des jetons dans un contrat : redeemFor ne doit jamais les convertir.
+    function parkInVault(uint256 aSeed, uint256 sSeed, uint256 amount) external {
+        address a = _actor(aSeed);
+        TrnchLsp.Series memory s = lsp.series(_sid(sSeed));
+        TrnchLspToken tk = sSeed % 2 == 0 ? TrnchLspToken(s.longToken) : TrnchLspToken(s.shortToken);
+        amount = bound(amount, 0, tk.balanceOf(a));
+        if (amount == 0) return;
+        vm.prank(a);
+        tk.transfer(address(vault), amount);
     }
 
     function pushPrice(uint256 price) external {
@@ -409,5 +472,37 @@ contract TrnchLspInvariantTest is Test {
             assertLe(s.mintFeeBps, lsp.MAX_FEE_BPS());
             assertLe(s.settleFeeBps, lsp.MAX_FEE_BPS());
         }
+    }
+
+    /// forge-config: default.invariant.runs = 256
+    /// forge-config: default.invariant.depth = 120
+    /// forge-config: default.invariant.fail-on-revert = true
+    function invariant_RedeemForPaysOnlyHolders() public view {
+        assertFalse(handler.keeperReceived(), "un non-holder a recu de l'USDG d'un redeemFor");
+    }
+
+    /// forge-config: default.invariant.runs = 256
+    /// forge-config: default.invariant.depth = 120
+    /// forge-config: default.invariant.fail-on-revert = true
+    function invariant_RedeemForNeverConvertsContracts() public view {
+        assertFalse(handler.vaultConverted(), "redeemFor a converti les jetons d'un contrat");
+    }
+
+    /// Couverture : l'action redeemFor du handler s'execute vraiment (pas seulement des retours anticipes).
+    function test_Handler_RedeemForActuallyRuns() public {
+        handler.mint(0, 0, 10_000e6);
+        handler.mint(1, 0, 10_000e6);
+        handler.parkInVault(0, 0, 1_000e6);
+        for (uint256 i; i < 4; ++i) {
+            handler.warpLong(6 days);
+        }
+        handler.settleNeutral(0);
+        assertTrue(lsp.series(1).settled);
+        handler.redeemFor(0, 1, 0, false);
+        handler.redeemFor(3, 0, 0, true);
+        assertEq(handler.redeemForCount(), 2);
+        assertFalse(handler.keeperReceived());
+        assertFalse(handler.vaultConverted());
+        assertGt(TrnchLspToken(lsp.series(1).longToken).balanceOf(handler.vaultAddr()), 0);
     }
 }

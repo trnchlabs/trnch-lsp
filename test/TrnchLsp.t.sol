@@ -1287,7 +1287,7 @@ contract TrnchLspTest is TrnchLspBase {
     }
 
     /// Revocation seulement pendant la premiere heure (avant que le prix de l'annulation soit connu).
-    function test_Cancel_RevokeOnlyInFirstHour() public {
+    function test_Cancel_RevokeOnlyInFirstFiveMinutes() public {
         uint256 sid = _create();
         vm.prank(owner);
         vm.expectRevert(TrnchLsp.NoPendingCancel.selector);
@@ -1298,11 +1298,11 @@ contract TrnchLspTest is TrnchLspBase {
         vm.prank(stranger);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
         lsp.revokeCancel(sid);
-        vm.warp(t + 1 hours);
+        vm.warp(t + 5 minutes);
         vm.prank(owner);
         vm.expectRevert(TrnchLsp.TooLate.selector);
         lsp.revokeCancel(sid);
-        vm.warp(t + 1 hours - 1);
+        vm.warp(t + 5 minutes - 1);
         vm.expectEmit(true, false, false, true, address(lsp));
         emit TrnchLsp.CancelRevoked(sid);
         vm.prank(owner);

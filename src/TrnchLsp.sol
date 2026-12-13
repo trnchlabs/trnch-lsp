@@ -69,7 +69,7 @@ interface IAggregatorV3 {
  *   - pause `createSeries` and `mint` only; recombine, settle, settleFallback, redeem and transfers are never blocked;
  *   - cancel a series (corporate action, e.g. a stock split that the feed does not adjust): `proposeCancel` (once per
  *     series, ever), then `executeCancel` (callable by anyone) from 24 h after the proposal until `mintClose` (1 h
- *     before the settlement window opens); `revokeCancel` withdraws a proposal for good, only during the first hour
+ *     before the settlement window opens); `revokeCancel` withdraws a proposal for good, only during the first 5 minutes
  *     after it. A cancelled series is settled by `settle` (anyone) at the TWAP of the hour that starts at the
  *     proposal, clamped to the band, with no settlement fee, a price unknown when the owner commits and already past
  *     when it can no longer revoke; if the window cannot be walked, `settleFallback` uses the round in force at the
@@ -115,6 +115,8 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     uint64 public constant OPEN_WINDOW = 30 minutes;
     /// @notice Length of the settlement window, ending at expiry.
     uint64 public constant SETTLE_WINDOW = 1 hours;
+    /// @notice The owner may revoke a cancel proposal only this soon after it, before the price hour it settles at is known.
+    uint64 public constant CANCEL_REVOKE_WINDOW = 5 minutes;
     /// @notice Minting closes this long before expiry.
     uint64 public constant MINT_CLOSE_BEFORE = 2 hours;
     /// @notice Delay of fee changes and cancellations.
@@ -134,6 +136,8 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     uint256 public constant MAX_ROUNDS = 200;
     /// @notice Most slots scheduled in one call.
     uint256 public constant MAX_SLOTS_PER_CALL = 400;
+    /// @notice Maximum holders per `redeemForMany`.
+    uint256 public constant MAX_REDEEM_BATCH = 200;
 
     // ----------------------------------------------------------------------------------------------------------------
     // Types
@@ -328,6 +332,7 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     error InsufficientGas();
     error BadPriceRange();
     error CollateralExceeded();
+    error HolderHasCode();
 
     // ----------------------------------------------------------------------------------------------------------------
     // Construction and admin
@@ -479,20 +484,20 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         emit CancelProposed(seriesId, eta, s.mintClose);
     }
 
-    /// @notice Withdraws a cancellation proposal, only during the first hour after it (before the price window ends);
+    /// @notice Withdraws a cancellation proposal, only during the first 5 minutes after it (before the price hour is known);
     /// minting resumes. The series cannot be proposed for cancellation again.
     function revokeCancel(uint256 seriesId) external onlyOwner {
         Series storage s = _seriesOf(seriesId);
         if (s.settled) revert AlreadySettled();
         if (s.cancelled || !_cancelPending(s)) revert NoPendingCancel();
-        if (block.timestamp >= uint256(s.cancelProposedAt) + SETTLE_WINDOW) revert TooLate();
+        if (block.timestamp >= uint256(s.cancelProposedAt) + CANCEL_REVOKE_WINDOW) revert TooLate();
         s.cancelRevoked = true;
         emit CancelRevoked(seriesId);
     }
 
     /**
      * @notice Cancels a series. Anyone, from 24 h after the proposal until `mintClose` (a proposal not revoked in its
-     * first hour is bound to be executed: nobody can let it lapse by waiting). Minting stops at once. The series then
+     * first 5 minutes is bound to be executed: nobody can let it lapse by waiting). Minting stops at once. The series then
      * settles through `settle` (anyone) at the TWAP of the hour that starts at the proposal, clamped to the band,
      * with no settlement fee; through `settleFallback` on the round in force at the window end when `settle` cannot
      * run; at 0.5 / 0.5 through `settleNeutral` as the last resort.
@@ -669,14 +674,68 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         if (longAmount == 0 && shortAmount == 0) revert ZeroAmount();
         Series storage s = _seriesOf(seriesId);
         if (!s.settled) revert NotSettled();
-        if (longAmount != 0) TrnchLspToken(s.longToken).burn(msg.sender, longAmount);
-        if (shortAmount != 0) TrnchLspToken(s.shortToken).burn(msg.sender, shortAmount);
-        (uint256 gross, uint256 fee, uint256 net) = _redeemAmounts(s, longAmount, shortAmount);
+        (uint256 gross, uint256 fee) = _redeemFrom(s, msg.sender, receiver, longAmount, shortAmount);
+        emit Redeemed(seriesId, msg.sender, receiver, longAmount, shortAmount, gross, fee);
+    }
+
+    /**
+     * @notice Keeper path of `redeem`: after settlement, anyone burns ALL the Long and Short of `holder` and the USDG
+     * goes to `holder`, never to the caller (the core is the only burner, no allowance is needed). Same checks,
+     * rounding, fee and collateral bound as `redeem`; emits `Redeemed(seriesId, holder, holder, ...)`. Only for
+     * holders without code (plain accounts): a contract (pool, vault, escrow, smart or EIP-7702 wallet) could be
+     * harmed by a forced conversion and redeems itself with `redeem`; reverts with `HolderHasCode` otherwise.
+     * Reverts with `ZeroAmount` if `holder` holds neither side.
+     * Not pausable. Reverts if USDG refuses the transfer to `holder` (for instance a freeze): use `redeemFor` alone
+     * for the other holders, `redeemForMany` reverts as a whole.
+     */
+    function redeemFor(uint256 seriesId, address holder) external nonReentrant {
+        Series storage s = _seriesOf(seriesId);
+        if (!s.settled) revert NotSettled();
+        if (holder.code.length != 0) revert HolderHasCode();
+        if (!_redeemAllFor(seriesId, s, holder)) revert ZeroAmount();
+    }
+
+    /**
+     * @notice `redeemFor` for up to `MAX_REDEEM_BATCH` holders of one series. Holders with no Long and no Short, and
+     * holders with code, are skipped without revert. An empty list reverts; a USDG transfer that fails reverts the
+     * whole batch.
+     */
+    function redeemForMany(uint256 seriesId, address[] calldata holders) external nonReentrant {
+        uint256 n = holders.length;
+        if (n == 0) revert EmptyBatch();
+        if (n > MAX_REDEEM_BATCH) revert BatchTooLarge();
+        Series storage s = _seriesOf(seriesId);
+        if (!s.settled) revert NotSettled();
+        for (uint256 i; i < n; ++i) {
+            _redeemAllFor(seriesId, s, holders[i]);
+        }
+    }
+
+    /// @dev Burns every side token of `holder`, pays `holder`, emits `Redeemed`. False if `holder` has code or
+    /// nothing to burn.
+    function _redeemAllFor(uint256 seriesId, Series storage s, address holder) private returns (bool) {
+        if (holder.code.length != 0) return false;
+        uint256 longAmount = TrnchLspToken(s.longToken).balanceOf(holder);
+        uint256 shortAmount = TrnchLspToken(s.shortToken).balanceOf(holder);
+        if (longAmount == 0 && shortAmount == 0) return false;
+        (uint256 gross, uint256 fee) = _redeemFrom(s, holder, holder, longAmount, shortAmount);
+        emit Redeemed(seriesId, holder, holder, longAmount, shortAmount, gross, fee);
+        return true;
+    }
+
+    /// @dev Shared body of `redeem` and `redeemFor`: burn from `from`, floor payouts, bound by collateral, pay `to`.
+    function _redeemFrom(Series storage s, address from, address to, uint256 longAmount, uint256 shortAmount)
+        private
+        returns (uint256 gross, uint256 fee)
+    {
+        if (longAmount != 0) TrnchLspToken(s.longToken).burn(from, longAmount);
+        if (shortAmount != 0) TrnchLspToken(s.shortToken).burn(from, shortAmount);
+        uint256 net;
+        (gross, fee, net) = _redeemAmounts(s, longAmount, shortAmount);
         if (gross > s.collateral) revert CollateralExceeded();
         s.collateral -= gross;
         accruedFees += fee;
-        if (net != 0) usdg.safeTransfer(receiver, net);
-        emit Redeemed(seriesId, msg.sender, receiver, longAmount, shortAmount, gross, fee);
+        if (net != 0) usdg.safeTransfer(to, net);
     }
 
     // ----------------------------------------------------------------------------------------------------------------
