@@ -147,7 +147,7 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
 
     /// Deux phases publient autour de la fenetre : seul le round de la phase la plus recente en vigueur regle.
     function test_OverlappingPhases_OnlyNewestPhaseHintSettles() public {
-        (OverlapPhaseFeed feed,, uint256 sid) = _overlapSeries(100); // bande +/-1 %
+        (OverlapPhaseFeed feed,, uint256 sid) = _overlapSeries(1000); // bande +/-10 % (MIN_BAND_BPS)
         vm.prank(alice);
         lsp.mint(sid, 100_000e6, alice);
 
@@ -164,12 +164,12 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         lsp.settle(sid, hintOld);
         lsp.settle(sid, hintNew);
         assertEq(lsp.series(sid).settlePrice, uint256(99_80000000));
-        assertEq(lsp.series(sid).longPayout, 400_000);
+        assertEq(lsp.series(sid).longPayout, 490_000); // 0.5 + (-0.2 %) / (2 x 10 %)
     }
 
     /// Meme regle pour le repli : un seul round canonique a l'echeance.
     function test_OverlappingPhases_FallbackUsesSingleCanonicalRound() public {
-        (OverlapPhaseFeed feed,, uint256 sid) = _overlapSeries(100);
+        (OverlapPhaseFeed feed,, uint256 sid) = _overlapSeries(1000);
         uint80 rOld = feed.push(1, 100_50000000, EXPIRY - 10);
         feed.push(1, 100_50000000, EXPIRY + 600);
         uint80 rNew = feed.push(2, 99_60000000, EXPIRY - 20);
@@ -180,7 +180,7 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
         vm.expectRevert(TrnchLsp.PhaseChange.selector);
         lsp.settleFallback(sid, rOld);
         lsp.settleFallback(sid, rNew);
-        assertEq(lsp.series(sid).longPayout, 300_000);
+        assertEq(lsp.series(sid).longPayout, 480_000); // 0.5 + (-0.4 %) / (2 x 10 %)
     }
 
     /// Une phase qui commence dans la fenetre : settle revert quel que soit le hint ; le repli la regle apres 72 h.

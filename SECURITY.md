@@ -26,11 +26,11 @@ burned only by `TrnchLsp`. Status: not deployed.
   7 days after that; series created afterwards only. A pending proposal can be revoked.
 - Pause `createSeries` and `mint`.
 - Cancel a series (corporate action the feed does not adjust, such as a split): one proposal per series, ever. The
-  proposal can be revoked only during its first hour. Anyone can execute it from 24 h after the proposal until
+  proposal can be revoked only during its first 5 minutes (`CANCEL_REVOKE_WINDOW`). Anyone can execute it from 24 h after the proposal until
   `mintClose` (expiry - 2 h); it cannot lapse by waiting. A cancelled series is settled by anyone through `settle` at
-  the TWAP of the hour that starts at the proposal, clamped to the band, with no settlement fee. That price is
-  unknown when the owner commits and already past when revoking stops being possible, so the owner keeps no option on
-  it. If the window cannot be walked (stale feed, phase change), `settleFallback` settles on the round in force at the
+  the TWAP of the hour that starts at the proposal, clamped to the band, with no settlement fee. On 0.5 %
+  deviation feeds that hour often holds no new round, so the price can already be on chain when the owner proposes;
+  the revoke is open for 5 minutes only, and should be signed together with each proposal. If the window cannot be walked (stale feed, phase change), `settleFallback` settles on the round in force at the
   window end, 72 h after it, if positive. Minting is suspended while a proposal is pending or executed. Every created
   series can be cancelled: a proposal made right after creation leaves at least 1 h of execution window. Holders can
   exit by recombining during the 24 h delay.
@@ -55,7 +55,7 @@ burned only by `TrnchLsp`. Status: not deployed.
 - Exits: `recombine` is free and never paused until settlement; a pair is always worth exactly 1 USDG.
 - Accounting: inflows measured by balance difference, outflows through `SafeERC20`, `nonReentrant` on every state
   change that moves USDG, payouts floored and fees rounded up, redemption bounded by the collateral of the series.
-- Bounds: fee cap 1 %, band 1 % to 90 %, at most 200 rounds per window, per-market and per-address deposit caps (a per-transaction cap was removed: splitting transactions bypasses it). One address can still use several addresses; the caps raise the cost of filling a market, they do not stop it.
+- Bounds: fee cap 1 %, band 10 % to 90 %, at most 200 rounds per window, per-market and per-address deposit caps (a per-transaction cap was removed: splitting transactions bypasses it). One address can still use several addresses; the caps raise the cost of filling a market, they do not stop it.
 - Timing: series creation from start + 30 min to expiry - 27 h, mint until expiry - 2 h, fees applied by the next
   `createSeries` once executable, so the fees of a series do not depend on who creates it.
 
@@ -64,6 +64,12 @@ burned only by `TrnchLsp`. Status: not deployed.
 - Chainlink: proxies report honest prices, `updatedAt` is the publication time, each phase starts at round 1. Only
   standard Chainlink proxies are listed as markets (reads of about 10-30 k gas); feeds with non-standard or expensive
   reads are out of scope. A later phase that reuses an earlier aggregator is outside this model.
+- Feed resolution: the stock feeds publish on a 0.5 % deviation or after 24 h and nothing in between, so a move smaller
+  than one step never reaches the settlement, and an hour can hold a single round or none. The payout error is
+  step / (2 x band): `MIN_BAND_BPS` is 10 % so that it stays at or below 2.5 % of a pair. For the same reason the
+  cancellation price (the hour that starts at the proposal) is often already on chain when the owner proposes: sign the
+  revoke together with each proposal. Open questions to Chainlink before mainnet: how each feed moves through a split or
+  a dividend, and whether a round can carry an `updatedAt` earlier than the block that first shows it.
 - USDG: centrally issued. A freeze of the contract by the issuer locks every USDG movement until it is lifted; there is
   no rescue path by design.
 - Sequencer: no uptime feed on Robinhood Chain; downtime is covered by the 72 h fallback and the 14-day neutral path.
@@ -112,5 +118,10 @@ fees): `test/TrnchLspEdgeCases.t.sol`.
   settles every series and executes every cancel proposal within the hour (otherwise, after 72 h, the first caller can
   choose between `settle` and `settleFallback`); `depositCap` is a launch limiter shared by every address; a keeper
   simulates a `redeemForMany` batch before sending it. Regression and fuzz tests: `test/review/`.
+- 2026-12-14, external review by HEY Research Lab at commit 78317e9, including a fork run against the three live
+  Chainlink proxies and the live USDG: no Critical, High or Medium issue, two Lows and ten notes. Fixed: `MIN_BAND_BPS`
+  raised from 1 % to 10 % (feed step, see trust assumptions); `proposeCancel` requires an execution window of at least
+  one hour (a proposal exactly 24 h before `mintClose` was executable for one second only); README revoke window;
+  `evm_version` pinned; the deployment tests are run with `-j 1`.
 - Rollout: testnet first, monitored continuously for several days, then
   a new review before a mainnet beta.

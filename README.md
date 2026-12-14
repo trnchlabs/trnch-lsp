@@ -32,10 +32,10 @@ per series, counted on `msg.sender` only (nobody can fill someone else's cap), a
 future zap or router that mints for users shares one cap as `msg.sender` and will need explicit handling.
 
 Cancellation (corporate action the feed does not adjust, such as a split): the owner proposes it once per series. It
-can be revoked only during the first hour; from 24 h after the proposal until `mintClose`, anyone can execute it, and a
-proposal cannot lapse by waiting. Minting stops while it is pending or executed. The series then settles through
-`settle` at the TWAP of the hour that starts at the proposal (a price unknown when the owner commits, already past
-when revoking is no longer possible), clamped to the band, with no settlement fee. If that window cannot be walked,
+can be revoked only during the first 5 minutes (sign the revoke together with each proposal); from 24 h after the
+proposal until `mintClose`, at least one hour, anyone can execute it, and a proposal cannot lapse by waiting. Minting stops while it is pending or executed. The series then settles through
+`settle` at the TWAP of the hour that starts at the proposal (on 0.5 % deviation feeds that hour often holds no new round, so
+the price can already be on chain when the owner commits), clamped to the band, with no settlement fee. If that window cannot be walked,
 `settleFallback` settles 72 h after the window end on the round in force there, if positive; 0.5 / 0.5 only through
 `settleNeutral`, 14 days after expiry.
 
@@ -54,8 +54,10 @@ Security model, trust assumptions, invariants and audits: [SECURITY.md](SECURITY
 ```sh
 forge install OpenZeppelin/openzeppelin-contracts@v5.7.0 foundry-rs/forge-std@v1.16.2 --no-git
 forge build
-forge test
+forge test -j 1
 ```
+
+`-j 1`: the testnet deployment tests share environment variables (`vm.setEnv`) and must not run in parallel.
 
 Solidity 0.8.28, Foundry. Dependencies: OpenZeppelin Contracts 5.7.0, forge-std 1.16.2.
 

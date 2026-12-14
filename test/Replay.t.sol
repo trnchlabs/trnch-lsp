@@ -106,14 +106,14 @@ contract ReplayTest is Test {
         _run(syms, bands);
     }
 
-    /// @dev Extra: the narrowest band (1 %) so that the clamp branches (all Long / all Short) show up on real data.
-    function test_replay_week_band100() public {
+    /// @dev Extra: the narrowest band (10 %, MIN_BAND_BPS) so that the clamp branches (all Long / all Short) show up on real data.
+    function test_replay_week_bandMin() public {
         vm.pauseGasMetering();
         uint8[] memory syms = new uint8[](3);
         uint16[] memory bands = new uint16[](3);
         for (uint8 i; i < 3; ++i) {
             syms[i] = i;
-            bands[i] = 100;
+            bands[i] = 1000;
         }
         _run(syms, bands);
     }

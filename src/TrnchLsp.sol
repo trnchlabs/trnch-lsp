@@ -71,8 +71,8 @@ interface IAggregatorV3 {
  *     series, ever), then `executeCancel` (callable by anyone) from 24 h after the proposal until `mintClose` (1 h
  *     before the settlement window opens); `revokeCancel` withdraws a proposal for good, only during the first 5 minutes
  *     after it. A cancelled series is settled by `settle` (anyone) at the TWAP of the hour that starts at the
- *     proposal, clamped to the band, with no settlement fee, a price unknown when the owner commits and already past
- *     when it can no longer revoke; if the window cannot be walked, `settleFallback` uses the round in force at the
+ *     proposal, clamped to the band, with no settlement fee (on 0.5 % deviation feeds that hour often holds no new
+ *     round, so the price can already be on chain when the owner commits); if the window cannot be walked, `settleFallback` uses the round in force at the
  *     window end 72 h later, and `settleNeutral` (0.5 / 0.5) is the last resort after 14 days. Every created series
  *     can be cancelled: a proposal made right after creation is executable for at least 1 h. This power can move
  *     value between Long and Short holders of that series; its 24 h delay lets holders exit by recombining, and
@@ -104,8 +104,9 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     uint16 public constant MAX_FEE_BPS = 100;
     /// @notice Default mint and settlement fees (0.25 %).
     uint16 public constant DEFAULT_FEE_BPS = 25;
-    /// @notice Band bounds (half width): 1 % to 90 %.
-    uint16 public constant MIN_BAND_BPS = 100;
+    /// @notice Band bounds (half width): 10 % to 90 %. The stock feeds move in 0.5 % deviation steps, so a move smaller
+    /// than one step never reaches the settlement; the payout error is step / (2 x band), at most 2.5 % of a pair here.
+    uint16 public constant MIN_BAND_BPS = 1000;
     uint16 public constant MAX_BAND_BPS = 9000;
     /// @notice Longest accepted heartbeat for a market.
     uint32 public constant MAX_HEARTBEAT = 7 days;
@@ -470,16 +471,18 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
 
     /**
      * @notice Starts the cancellation of a series (corporate action). Privileged: see the contract notice. Executable
-     * by anyone from 24 h after the proposal until `mintClose`; refused when that range is empty. Minting of the
-     * series is suspended while the proposal is pending. One proposal per series, ever. The cancellation price is the
-     * TWAP of the hour that starts at the proposal, unknown when the owner commits.
+     * by anyone from 24 h after the proposal until `mintClose`; refused when that window would last less than 1 h. Minting of the
+     * series is suspended while the proposal is pending, and the execution window lasts at least one hour. One proposal
+     * per series, ever. The cancellation price is the TWAP of the hour that starts at the proposal; on 0.5 % deviation
+     * feeds that hour often holds no new round, so the price can already be on chain when the owner commits.
      */
     function proposeCancel(uint256 seriesId) external onlyOwner {
         Series storage s = _seriesOf(seriesId);
         if (s.settled) revert AlreadySettled();
         if (s.cancelProposedAt != 0) revert CancelAlreadyProposed();
         uint64 eta = uint64(block.timestamp) + TIMELOCK;
-        if (eta > s.mintClose) revert TooLate();
+        // The execution window [eta, mintClose] must last at least one hour, never a single second.
+        if (uint256(eta) + 1 hours > s.mintClose) revert TooLate();
         s.cancelProposedAt = uint64(block.timestamp);
         emit CancelProposed(seriesId, eta, s.mintClose);
     }

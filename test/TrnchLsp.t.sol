@@ -261,10 +261,10 @@ contract TrnchLspTest is TrnchLspBase {
         vm.expectRevert(TrnchLsp.BadHeartbeat.selector);
         lsp.addMarket("X", address(agg), 7 days + 1, 3000, 1, 1);
         vm.expectRevert(TrnchLsp.BadBand.selector);
-        lsp.addMarket("X", address(agg), 1 days, 99, 1, 1);
+        lsp.addMarket("X", address(agg), 1 days, 999, 1, 1);
         vm.expectRevert(TrnchLsp.BadBand.selector);
         lsp.addMarket("X", address(agg), 1 days, 9001, 1, 1);
-        lsp.addMarket("X", address(agg), 1 days, 100, 1, 1);
+        lsp.addMarket("X", address(agg), 1 days, 1000, 1, 1);
         lsp.addMarket("Y", address(agg), 7 days, 9000, 1, 1);
         vm.expectRevert(TrnchLsp.BadBand.selector);
         lsp.setBand(1, 9001);
@@ -1229,21 +1229,63 @@ contract TrnchLspTest is TrnchLspBase {
         lsp.proposeCancel(sid);
     }
 
+    /// Revue HEY du 14/12 : bande minimale 10 % aussi sur setBand.
+    function test_SetBand_MinBand() public {
+        vm.startPrank(owner);
+        vm.expectRevert(TrnchLsp.BadBand.selector);
+        lsp.setBand(1, 999);
+        lsp.setBand(1, 1000);
+        vm.stopPrank();
+    }
+
+    /// Revue HEY du 14/12 : la derniere proposition (mc - 25 h) s'execute des mc - 1 h.
+    function test_Cancel_LastProposalWindowIsOneHour() public {
+        uint256 sid = _create();
+        uint64 mc = EXPIRY - 2 hours;
+        vm.warp(mc - 25 hours);
+        vm.prank(owner);
+        lsp.proposeCancel(sid);
+        vm.warp(mc - 1 hours - 1);
+        vm.expectRevert();
+        lsp.executeCancel(sid);
+        vm.warp(mc - 1 hours);
+        lsp.executeCancel(sid);
+        assertTrue(lsp.series(sid).cancelled);
+    }
+
+    /// proposeCancel passe si et seulement si la fenetre d'execution dure au moins 1 h.
+    function testFuzz_ProposeCancel_WindowAtLeastOneHour(uint256 t) public {
+        uint256 sid = _create();
+        uint64 mc = EXPIRY - 2 hours;
+        t = bound(t, block.timestamp, mc);
+        vm.warp(t);
+        vm.prank(owner);
+        if (t + 25 hours <= mc) {
+            lsp.proposeCancel(sid);
+            (bool pending, uint64 eta, uint64 deadline) = lsp.cancelState(sid);
+            assertTrue(pending);
+            assertGe(uint256(deadline), uint256(eta) + 1 hours);
+        } else {
+            vm.expectRevert(TrnchLsp.TooLate.selector);
+            lsp.proposeCancel(sid);
+        }
+    }
+
     function test_Cancel_NeverAfterMintClose() public {
         uint256 sid = _create();
         uint64 mc = EXPIRY - 2 hours;
-        // proposition dont l'execution tomberait apres mintClose : refusee
-        vm.warp(mc - 24 hours + 1);
+        // proposition dont la fenetre d'execution durerait moins d'une heure : refusee (revue HEY du 14/12)
+        vm.warp(mc - 25 hours + 1);
         vm.prank(owner);
         vm.expectRevert(TrnchLsp.TooLate.selector);
         lsp.proposeCancel(sid);
-        // derniere proposition possible : executable exactement a mintClose, plus apres
-        vm.warp(mc - 24 hours);
+        // derniere proposition possible : executable de mc - 1 h a mintClose, plus apres
+        vm.warp(mc - 25 hours);
         vm.prank(owner);
         lsp.proposeCancel(sid);
         (bool pending, uint64 eta, uint64 deadline) = lsp.cancelState(sid);
         assertTrue(pending);
-        assertEq(eta, mc);
+        assertEq(eta, mc - 1 hours);
         assertEq(deadline, mc);
         vm.warp(mc + 1);
         vm.expectRevert(TrnchLsp.TooLate.selector);

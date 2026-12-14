@@ -21,7 +21,7 @@ import {MockUSDG, MockFeed} from "./mocks/TestnetMocks.sol";
  *   LSP_SYMBOLS         market symbols, e.g. NVDA,TSLA
  *   LSP_FEEDS           Chainlink proxy of each market
  *   LSP_HEARTBEATS      max heartbeat in seconds of each feed
- *   LSP_BANDS_BPS       half band of each market in bps (3000 = +/-30 %)
+ *   LSP_BANDS_BPS       half band of each market in bps (3000 = +/-30 %), 1000 to 9000 (MIN_BAND_BPS, MAX_BAND_BPS)
  *   LSP_DEPOSIT_CAPS    deposit cap of each market, USDG base units (6 decimals)
  *   LSP_PER_ADDRESS_CAPS     per-address cap per series of each market, USDG base units (0 = none)
  * Mocks (no testnet USDG or Chainlink stock feed address is known): set LSP_MOCKS=1 to deploy a MockUSDG (free mint)
