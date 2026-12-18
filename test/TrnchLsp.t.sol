@@ -134,7 +134,7 @@ abstract contract TrnchLspBase is Test {
         vm.warp(START - 3 days);
         usdg = new MockUSDG();
         agg = new MockAggregator();
-        lsp = new TrnchLsp(owner, address(usdg), feeTo);
+        lsp = new TrnchLsp(owner, address(0), address(usdg), feeTo, new address[](0));
         vm.startPrank(owner);
         lsp.addMarket("NVDA", address(agg), 1 days, 3000, 1_000_000e6, 0);
         lsp.scheduleSlots(1, _u64(START), _u64(EXPIRY));
@@ -204,14 +204,14 @@ contract TrnchLspTest is TrnchLspBase {
 
     function test_Constructor_Reverts() public {
         vm.expectRevert(TrnchLsp.ZeroAddress.selector);
-        new TrnchLsp(owner, address(0), feeTo);
+        new TrnchLsp(owner, address(0), address(0), feeTo, new address[](0));
         vm.expectRevert(TrnchLsp.ZeroAddress.selector);
-        new TrnchLsp(owner, address(usdg), address(0));
+        new TrnchLsp(owner, address(0), address(usdg), address(0), new address[](0));
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableInvalidOwner.selector, address(0)));
-        new TrnchLsp(address(0), address(usdg), feeTo);
+        new TrnchLsp(address(0), address(0), address(usdg), feeTo, new address[](0));
         MockAggregator notSix = new MockAggregator();
         vm.expectRevert(TrnchLsp.BadDecimals.selector);
-        new TrnchLsp(owner, address(notSix), feeTo);
+        new TrnchLsp(owner, address(0), address(notSix), feeTo, new address[](0));
     }
 
     function test_RenounceDisabled_TwoStepOwnership() public {
@@ -245,7 +245,7 @@ contract TrnchLspTest is TrnchLspBase {
 
     function test_AddMarket_Reverts() public {
         vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
+        vm.expectRevert(TrnchLsp.NotOwnerOrOperator.selector);
         lsp.addMarket("X", address(agg), 1 days, 3000, 1, 1);
         vm.startPrank(owner);
         vm.expectRevert(TrnchLsp.BadSymbol.selector);
@@ -290,7 +290,7 @@ contract TrnchLspTest is TrnchLspBase {
 
     function test_ScheduleSlots_Reverts() public {
         vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
+        vm.expectRevert(TrnchLsp.NotOwnerOrOperator.selector);
         lsp.scheduleSlots(1, _u64(START + 7 days), _u64(EXPIRY + 7 days));
         vm.startPrank(owner);
         vm.expectRevert(TrnchLsp.UnknownMarket.selector);
@@ -543,7 +543,7 @@ contract TrnchLspTest is TrnchLspBase {
 
     function test_Mint_TaxTokenRejected() public {
         MockTaxToken tax = new MockTaxToken();
-        TrnchLsp l2 = new TrnchLsp(owner, address(tax), feeTo);
+        TrnchLsp l2 = new TrnchLsp(owner, address(0), address(tax), feeTo, new address[](0));
         vm.startPrank(owner);
         l2.addMarket("NVDA", address(agg), 1 days, 3000, 1e12, 0);
         l2.scheduleSlots(1, _u64(START), _u64(EXPIRY));
@@ -1456,7 +1456,7 @@ contract TrnchLspTest is TrnchLspBase {
         uint256 sid = _create();
         _mint(alice, sid, 100e6);
         vm.prank(stranger);
-        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger));
+        vm.expectRevert(TrnchLsp.NotOwnerOrOperator.selector);
         lsp.setPaused(true);
         vm.expectEmit(false, false, false, true, address(lsp));
         emit TrnchLsp.Paused(true);

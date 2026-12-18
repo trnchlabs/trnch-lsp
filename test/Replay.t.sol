@@ -241,15 +241,21 @@ contract ReplayTest is Test {
 
     function _buildEvents() internal view returns (Ev[] memory evs) {
         uint256 cnt = 4 + 1;
-        for (uint256 m; m < mks.length; ++m) cnt += data[mks[m].sym].length - 1;
+        for (uint256 m; m < mks.length; ++m) {
+            cnt += data[mks[m].sym].length - 1;
+        }
         cnt += plans.length * 9;
         evs = new Ev[](cnt);
         uint256 n;
-        for (uint8 s; s < 3; ++s) evs[n++] = Ev(data[s][0].t * 100 + K_DEPLOY, K_DEPLOY, s, 0);
+        for (uint8 s; s < 3; ++s) {
+            evs[n++] = Ev(data[s][0].t * 100 + K_DEPLOY, K_DEPLOY, s, 0);
+        }
         evs[n++] = Ev(tFirst * 100 + K_SETUP, K_SETUP, 0, 0);
         for (uint32 m; m < mks.length; ++m) {
             Pt[] storage d = data[mks[m].sym];
-            for (uint32 j = 1; j < d.length; ++j) evs[n++] = Ev(d[j].t * 100 + K_PUSH, K_PUSH, m, j);
+            for (uint32 j = 1; j < d.length; ++j) {
+                evs[n++] = Ev(d[j].t * 100 + K_PUSH, K_PUSH, m, j);
+            }
         }
         for (uint32 i; i < plans.length; ++i) {
             Plan storage p = plans[i];
@@ -287,7 +293,7 @@ contract ReplayTest is Test {
     function _deploy(uint8 sym) internal {
         if (address(usdg) == address(0)) {
             usdg = new MockUSDG();
-            lsp = new TrnchLsp(address(this), address(usdg), feeRecipient);
+            lsp = new TrnchLsp(address(this), address(0), address(usdg), feeRecipient, new address[](0));
             assertEq(lsp.MIN_SLOT_LENGTH(), lsp_minSlot(), "MIN_SLOT_LENGTH");
         }
         for (uint256 m; m < mks.length; ++m) {

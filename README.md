@@ -24,8 +24,11 @@ before settlement.
 
 Test deployment only: mock collateral and mock price feeds, owner is a testnet-only key. Not the mainnet setup. These addresses run the code before the security review fix; a redeploy follows.
 
-Mainnet owner: a Safe multisig. On testnet the owner is a server key held by trnch, not a multisig: treat every
-owner power below as a single-key power there.
+Roles. The owner (set in the constructor, two-step transfer, renounce disabled) keeps fees, cancellations and the
+operator. The operator (set in the constructor, replaced or removed by the owner with `setOperator`) runs the market
+schedule: `addMarket` on feeds the owner approved, `scheduleSlots` (400 days ahead at most), `setCaps`, `setBand` and
+`setPaused` (never lifting an owner pause). The owner approves feeds and can do everything the operator does. On mainnet the owner is the founder's wallet and the operator a server key held by trnch: treat every operator
+power as a single-key power. On testnet the owner is also a server key held by trnch.
 
 Caps: `depositCap` limits the open collateral of a market; `perAddressCap` (0 = none) limits what one address can mint
 per series, counted on `msg.sender` only (nobody can fill someone else's cap), and recombining does not lower it. A
@@ -65,10 +68,11 @@ Solidity 0.8.28, Foundry. Dependencies: OpenZeppelin Contracts 5.7.0, forge-std 
 
 `script/DeployTestnet.s.sol` deploys `TrnchLsp`, adds the markets and (optionally) schedules slots. The deployer signs
 himself (`--ledger`, `--account <keystore name>` or `--interactive`); the script never reads a private key. The
-deployer is owner during the script, then proposes the ownership to the Safe, which must call `acceptOwnership()`.
+deployer is owner during the script, then proposes the ownership to `LSP_OWNER`, which must call `acceptOwnership()`. With `LSP_OPERATOR`, the operator and the market feeds are set in the constructor.
 
 ```sh
-export LSP_OWNER=<Safe address>
+export LSP_OWNER=<owner address>
+export LSP_OPERATOR=<operator address, optional>
 export LSP_USDG=<testnet USDG address>
 export LSP_FEE_RECIPIENT=<fee recipient address>
 export LSP_SYMBOLS=NVDA,TSLA

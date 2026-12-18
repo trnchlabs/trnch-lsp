@@ -118,7 +118,7 @@ contract TrnchLspPhaseEdgeCasesTest is Test {
     function setUp() public {
         vm.warp(START - 3 days);
         usdg = new MockUSDG();
-        lsp = new TrnchLsp(owner, address(usdg), feeTo);
+        lsp = new TrnchLsp(owner, address(0), address(usdg), feeTo, new address[](0));
         usdg.mint(alice, 10_000_000e6);
         usdg.mint(bob, 10_000_000e6);
         vm.prank(alice);
@@ -621,7 +621,7 @@ contract TrnchLspPhasedFeedEdgeCasesTest is Test {
         vm.warp(START - 3 days);
         usdg = new MockUSDG();
         feed = new OverlapPhaseFeed();
-        lsp = new TrnchLsp(owner, address(usdg), feeTo);
+        lsp = new TrnchLsp(owner, address(0), address(usdg), feeTo, new address[](0));
         uint64[] memory s = new uint64[](1);
         uint64[] memory e = new uint64[](1);
         (s[0], e[0]) = (START, EXPIRY);

@@ -378,7 +378,7 @@ contract TrnchLspInvariantTest is Test {
         usdg = new MockUSDG();
         agg = new MockAggregator();
         address owner = makeAddr("owner");
-        lsp = new TrnchLsp(owner, address(usdg), makeAddr("feeTo"));
+        lsp = new TrnchLsp(owner, address(0), address(usdg), makeAddr("feeTo"), new address[](0));
         uint64[] memory starts = new uint64[](3);
         uint64[] memory expiries = new uint64[](3);
         (starts[0], starts[1], starts[2]) = (START, START, START + 1 hours);

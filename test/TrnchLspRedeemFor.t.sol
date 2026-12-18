@@ -349,7 +349,7 @@ contract TrnchLspRedeemForHookTest is TrnchLspBase {
     function _boot() internal {
         husdg = new MockHookUSDG();
         feed = new MockAggregator();
-        core = new TrnchLsp(owner, address(husdg), feeTo);
+        core = new TrnchLsp(owner, address(0), address(husdg), feeTo, new address[](0));
         vm.warp(START - 3 days);
         vm.startPrank(owner);
         core.addMarket("NVDA", address(feed), 1 days, 3000, 1_000_000e6, 100_000e6);

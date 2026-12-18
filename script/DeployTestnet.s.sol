@@ -15,7 +15,9 @@ import {MockUSDG, MockFeed} from "./mocks/TestnetMocks.sol";
  * starts the two-step transfer to the Safe (`LSP_OWNER`). The Safe must call `acceptOwnership()` to finish.
  *
  * Environment (lists are comma separated, one entry per market, same order):
- *   LSP_OWNER           Safe address that becomes owner
+ *   LSP_OWNER           address that becomes owner
+ *   LSP_OPERATOR        optional operator (server key that runs markets and slots), 0 = none; the feeds below are
+ *                       approved for it at deployment
  *   LSP_USDG            collateral token (6 decimals)
  *   LSP_FEE_RECIPIENT   fee recipient
  *   LSP_SYMBOLS         market symbols, e.g. NVDA,TSLA
@@ -36,6 +38,7 @@ contract DeployTestnet is Script {
 
     struct Params {
         address owner;
+        address operator;
         address usdg;
         address feeRecipient;
         bool mocks;
@@ -65,7 +68,8 @@ contract DeployTestnet is Script {
                 console.log("MockFeed:", p.feeds[i]);
             }
         }
-        lsp = new TrnchLsp(deployer, p.usdg, p.feeRecipient);
+        lsp = new TrnchLsp(deployer, p.operator, p.usdg, p.feeRecipient, p.feeds);
+        require(lsp.operator() == p.operator && lsp.feeRecipient() == p.feeRecipient, "constructor arguments");
         console.log("TrnchLsp:", address(lsp));
 
         uint64[] memory starts = new uint64[](p.slotStarts.length);
@@ -104,6 +108,7 @@ contract DeployTestnet is Script {
 
     function _load() internal view returns (Params memory p) {
         p.owner = vm.envAddress("LSP_OWNER");
+        p.operator = vm.envOr("LSP_OPERATOR", address(0));
         p.mocks = vm.envOr("LSP_MOCKS", false);
         if (p.mocks) {
             // Mocks are for the testnet only (also enforced in `run`).

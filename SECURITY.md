@@ -13,11 +13,12 @@ burned only by `TrnchLsp`. Status: not deployed.
 
 | Role | Who | Powers |
 |------|-----|--------|
-| Owner | mainnet: a Safe multisig. Testnet: a single server key held by trnch, not a multisig. `Ownable2Step`, renounce disabled | admin functions below |
+| Owner | mainnet: the founder's wallet, which signs no routine work. Testnet: a server key held by trnch. `Ownable2Step`, renounce disabled | admin functions below |
+| Operator | a server key held by trnch, set at deployment, replaced or removed by the owner (`setOperator`) | markets on approved feeds, slots, caps, band, pause (not an owner pause) |
 | Anyone | any account or keeper | `createSeries`, `mint`, `recombine`, `settle`, `settleFallback`, `settleNeutral`, `redeem`, `applyFees`, `sweepFees` |
 | `TrnchLsp` | the deploying contract | the only minter and burner of its side tokens |
 
-### What the Safe can do
+### What the owner can do
 
 - Add markets (symbol, Chainlink proxy, heartbeat, band, caps) and schedule slots in advance.
 - Change a market band (series created afterwards only) and its caps: `depositCap` (open collateral of the market) and
@@ -35,7 +36,23 @@ burned only by `TrnchLsp`. Status: not deployed.
   series can be cancelled: a proposal made right after creation leaves at least 1 h of execution window. Holders can
   exit by recombining during the 24 h delay.
 
-### What the Safe cannot do
+### What the operator can do
+
+The operator lets the schedule run without the owner signing routine work. Its actions take effect at once, with no
+delay; the owner's brake is `setOperator(address(0))`, then a pause.
+
+- Add a market, only on a feed the owner approved (at deployment or with `setFeedApproved`). A compromised operator
+  can still list an approved feed under a misleading symbol; the trnch site lists markets from its own allowlist.
+- Schedule slots, each expiring at most `MAX_SCHEDULE_HORIZON` (400 days) ahead, so no far-future slot can block a
+  market.
+- Change caps and the band of a market (series created afterwards only for the band).
+- Pause and resume `createSeries` and `mint`, but never lift or repeat a pause set by the owner (`ownerPaused`). A
+  pause, by either role, can make the creation window of a slot lapse: that series is then never created, no funds
+  are at stake.
+- It cannot touch fees, cancellations, feeds approval, ownership, collateral, created series or settlements.
+- It survives an ownership transfer: the new owner rotates it with `setOperator`.
+
+### What neither role can do
 
 - Move collateral: no owner path transfers USDG; fees go only to the fee recipient through `sweepFees`.
 - Change a created series (range, fees, feed, times) or a settlement.

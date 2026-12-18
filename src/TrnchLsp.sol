@@ -59,7 +59,11 @@ interface IAggregatorV3 {
  * delay, with a round of the newest phase. A read that fails because the caller sent too little gas reverts, so a
  * missing round cannot be faked by starving the call.
  *
- * Privileged roles (the owner, a Safe multisig; two-step ownership, renounce disabled). The owner can:
+ * Privileged roles. The owner (two-step ownership, renounce disabled) and the operator (a server key set by the owner,
+ * 0 = none). The operator runs the schedule: it adds markets on feeds the owner approved (at deployment or with
+ * `setFeedApproved`), schedules slots (expiry at most `MAX_SCHEDULE_HORIZON` ahead), changes bands and caps, and pauses
+ * or resumes, except a pause set by the owner. Its actions take effect at once; the owner cuts it off with
+ * `setOperator(address(0))`. The owner can do all of that on any feed, and:
  *   - add markets, schedule slots, change a market band (series created afterwards only) and its deposit caps
  *     (`depositCap` per market, `perAddressCap` per address and series, 0 = none; caps never limit recombine, settle
  *     or redeem);
@@ -77,7 +81,7 @@ interface IAggregatorV3 {
  *     can be cancelled: a proposal made right after creation is executable for at least 1 h. This power can move
  *     value between Long and Short holders of that series; its 24 h delay lets holders exit by recombining, and
  *     minting of the series is suspended while a proposal is pending or executed.
- * The owner cannot move collateral, change a created series, or touch a settlement. Fees accrue in the contract and
+ * Neither role can move collateral, change a created series, or touch a settlement. Fees accrue in the contract and
  * `sweepFees` (anyone) sends them to the fee recipient.
  *
  * Collateral: USDG (6 decimals, centrally issued). Inflows are measured by balance difference. Outflows use
@@ -137,6 +141,8 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     uint256 public constant MAX_ROUNDS = 200;
     /// @notice Most slots scheduled in one call.
     uint256 public constant MAX_SLOTS_PER_CALL = 400;
+    /// @notice A slot can expire at most this far ahead of its scheduling: a far-future slot cannot block a market.
+    uint64 public constant MAX_SCHEDULE_HORIZON = 400 days;
     /// @notice Maximum holders per `redeemForMany`.
     uint256 public constant MAX_REDEEM_BATCH = 200;
 
@@ -223,6 +229,13 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     uint256 public accruedFees;
     /// @notice True while `createSeries` and `mint` are paused.
     bool public isPaused;
+    /// @notice Runs the market schedule (markets, slots, caps, band, pause) so the owner never has to sign routine work.
+    /// The owner keeps fees, cancellations and the operator itself, and can do everything the operator does. 0 = none.
+    address public operator;
+    /// @notice Feeds the operator may list a market on. Set at deployment and by the owner; the owner lists any feed.
+    mapping(address => bool) public approvedFeed;
+    /// @notice True while a pause set by the owner holds: the operator can then neither resume nor pause again.
+    bool public ownerPaused;
     /// @notice Pending fee change, if any (`executableAt` = 0 when none).
     PendingFees public pendingFees;
 
@@ -286,12 +299,17 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     event FeesApplied(uint16 mintFeeBps, uint16 settleFeeBps, address recipient);
     event FeesSwept(address indexed recipient, uint256 amount);
     event Paused(bool paused);
+    event OperatorSet(address indexed previousOperator, address indexed newOperator);
+    event FeedApproved(address indexed feed, bool approved);
 
     // ----------------------------------------------------------------------------------------------------------------
     // Errors
     // ----------------------------------------------------------------------------------------------------------------
 
     error ZeroAddress();
+    error NotOwnerOrOperator();
+    error FeedNotApproved();
+    error OwnerPaused();
     error RenounceDisabled();
     error BadDecimals();
     error BadSymbol();
@@ -339,8 +357,27 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     // Construction and admin
     // ----------------------------------------------------------------------------------------------------------------
 
-    constructor(address initialOwner, address usdg_, address feeRecipient_) Ownable(initialOwner) {
+    /// @dev The owner, or the operator when one is set.
+    modifier onlyOwnerOrOperator() {
+        if (msg.sender != owner() && msg.sender != operator) revert NotOwnerOrOperator();
+        _;
+    }
+
+    /// @param operator_ The operator from the start (0 = none): the owner never signs at deployment.
+    /// @param feeds_ The feeds the operator may list markets on from the start (Chainlink proxies).
+    constructor(address initialOwner, address operator_, address usdg_, address feeRecipient_, address[] memory feeds_)
+        Ownable(initialOwner)
+    {
         if (usdg_ == address(0) || feeRecipient_ == address(0)) revert ZeroAddress();
+        if (operator_ != address(0)) {
+            operator = operator_;
+            emit OperatorSet(address(0), operator_);
+        }
+        for (uint256 i; i < feeds_.length; ++i) {
+            if (feeds_[i] == address(0)) revert ZeroAddress();
+            approvedFeed[feeds_[i]] = true;
+            emit FeedApproved(feeds_[i], true);
+        }
         if (IERC20Metadata(usdg_).decimals() != 6) revert BadDecimals();
         usdg = IERC20(usdg_);
         feeRecipient = feeRecipient_;
@@ -357,10 +394,11 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         uint16 bandBps,
         uint256 depositCap,
         uint256 perAddressCap
-    ) external onlyOwner returns (uint256 marketId) {
+    ) external onlyOwnerOrOperator returns (uint256 marketId) {
         uint256 len = bytes(symbol).length;
         if (len == 0 || len > 16) revert BadSymbol();
         if (feed == address(0) || feed.code.length == 0) revert ZeroAddress();
+        if (msg.sender != owner() && !approvedFeed[feed]) revert FeedNotApproved();
         if (heartbeatMax == 0 || heartbeatMax > MAX_HEARTBEAT) revert BadHeartbeat();
         if (bandBps < MIN_BAND_BPS || bandBps > MAX_BAND_BPS) revert BadBand();
         marketId = ++marketCount;
@@ -375,7 +413,7 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
     }
 
     /// @notice Changes the band of a market, for series created afterwards. Existing series keep their range.
-    function setBand(uint256 marketId, uint16 bandBps) external onlyOwner {
+    function setBand(uint256 marketId, uint16 bandBps) external onlyOwnerOrOperator {
         Market storage m = _market(marketId);
         if (bandBps < MIN_BAND_BPS || bandBps > MAX_BAND_BPS) revert BadBand();
         m.bandBps = bandBps;
@@ -384,7 +422,7 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
 
     /// @notice Raises or lowers the deposit caps of a market, at any time. Caps only limit `mint`. `perAddressCap` is
     /// per series and address, 0 = no cap.
-    function setCaps(uint256 marketId, uint256 depositCap, uint256 perAddressCap) external onlyOwner {
+    function setCaps(uint256 marketId, uint256 depositCap, uint256 perAddressCap) external onlyOwnerOrOperator {
         Market storage m = _market(marketId);
         m.depositCap = depositCap;
         m.perAddressCap = perAddressCap;
@@ -395,7 +433,10 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
      * @notice Appends slots to a market. Each slot must start in the future, last at least `MIN_SLOT_LENGTH`, and the list
      * (existing slots included) must be strictly increasing in (start, expiry): no duplicate.
      */
-    function scheduleSlots(uint256 marketId, uint64[] calldata starts, uint64[] calldata expiries) external onlyOwner {
+    function scheduleSlots(uint256 marketId, uint64[] calldata starts, uint64[] calldata expiries)
+        external
+        onlyOwnerOrOperator
+    {
         _market(marketId);
         uint256 n = starts.length;
         if (n == 0) revert EmptyBatch();
@@ -407,7 +448,9 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         for (uint256 i; i < n; ++i) {
             uint64 s = starts[i];
             uint64 e = expiries[i];
-            if (s <= block.timestamp || e < s + MIN_SLOT_LENGTH) revert BadSlot(i);
+            if (s <= block.timestamp || e < s + MIN_SLOT_LENGTH || e > block.timestamp + MAX_SCHEDULE_HORIZON) {
+                revert BadSlot(i);
+            }
             if (s < prev.start || (s == prev.start && e <= prev.expiry)) revert BadSlot(i);
             prev = Slot(s, e);
             slots.push(prev);
@@ -415,8 +458,25 @@ contract TrnchLsp is Ownable2Step, ReentrancyGuard {
         emit SlotsScheduled(marketId, first, n);
     }
 
+    /// @notice Sets or removes (0) the operator. Owner only: the way to cut off a lost or compromised operator key.
+    /// Ownership transfers leave the operator in place: the new owner rotates it if needed.
+    function setOperator(address newOperator) external onlyOwner {
+        emit OperatorSet(operator, newOperator);
+        operator = newOperator;
+    }
+
+    /// @notice Lets the operator list markets on `feed`, or stops it (existing markets keep their feed). Owner only.
+    function setFeedApproved(address feed, bool approved) external onlyOwner {
+        if (feed == address(0)) revert ZeroAddress();
+        approvedFeed[feed] = approved;
+        emit FeedApproved(feed, approved);
+    }
+
     /// @notice Pauses or resumes `createSeries` and `mint`. Nothing else can be paused.
-    function setPaused(bool paused_) external onlyOwner {
+    /// A pause set by the owner holds until the owner resumes: the operator cannot lift it.
+    function setPaused(bool paused_) external onlyOwnerOrOperator {
+        if (msg.sender == owner()) ownerPaused = paused_;
+        else if (ownerPaused) revert OwnerPaused();
         isPaused = paused_;
         emit Paused(paused_);
     }
